@@ -7,9 +7,7 @@ use iced::widget::{
     Id, button, canvas, column, container, image, operation, responsive, row, space, stack, text,
     text_input,
 };
-use iced::{
-    Alignment, Color, ContentFit, Element, Fill, Padding, Subscription, Task, Theme, window,
-};
+use iced::{Alignment, ContentFit, Element, Fill, Padding, Subscription, Task, Theme, window};
 use reticle_core::annotations::{AnnotationKind, Document, ToolKind};
 use reticle_core::config::Config;
 use reticle_core::detect::SnapMap;
@@ -1412,7 +1410,7 @@ pub fn run_layer_shell() -> iced_layershell::Result {
     iced_layershell::application(App::boot, "reticle-overlay", App::update, App::view)
         .theme(App::theme)
         .style(|_app, _theme| iced::theme::Style {
-            background_color: Color::TRANSPARENT,
+            background_color: iced::Color::TRANSPARENT,
             text_color: theme::TEXT,
         })
         .subscription(App::subscription)
