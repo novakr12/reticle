@@ -1,0 +1,1386 @@
+use crate::canvas::ReticleCanvas;
+use crate::theme;
+use iced::font::{self, Font};
+use iced::keyboard::{self, Key, key::Named};
+use iced::time::{self, Duration};
+use iced::widget::{
+    Id, button, canvas, column, container, image, operation, row, space, stack, text, text_input,
+};
+use iced::{Alignment, ContentFit, Element, Fill, Padding, Subscription, Task, Theme, window};
+use reticle_core::annotations::{AnnotationKind, Document, ToolKind};
+use reticle_core::config::Config;
+use reticle_core::detect::SnapMap;
+use reticle_core::ocr;
+use reticle_core::output;
+use reticle_core::render::{self, ExportStyle};
+use reticle_core::{ColorRgba, Point, Rect, RgbaFrame};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+const TOOL_SLOT_WIDTHS: [f32; 9] = [56.0, 54.0, 46.0, 70.0, 64.0, 44.0, 46.0, 42.0, 44.0];
+const TOOL_SPACING: f32 = 2.0;
+const SLOT_HEIGHT: f32 = 26.0;
+const STROKE_SLOT_WIDTH: f32 = 26.0;
+const STROKE_SPACING: f32 = 2.0;
+
+fn tool_slot_geometry(tool: ToolKind) -> (f32, f32) {
+    let mut x = 0.0_f32;
+    for (idx, candidate) in ToolKind::ALL.into_iter().enumerate() {
+        let w = TOOL_SLOT_WIDTHS[idx];
+        if candidate == tool {
+            return (x, w);
+        }
+        x += w + TOOL_SPACING;
+    }
+    (0.0, TOOL_SLOT_WIDTHS[0])
+}
+
+fn stroke_slot_x(width: f32) -> f32 {
+    if (width - 2.5).abs() < 0.25 {
+        0.0
+    } else if (width - 4.0).abs() < 0.25 {
+        STROKE_SLOT_WIDTH + STROKE_SPACING
+    } else {
+        (STROKE_SLOT_WIDTH + STROKE_SPACING) * 2.0
+    }
+}
+
+fn damp_towards(current: f32, target: f32, t: f32, eps: f32) -> f32 {
+    let diff = target - current;
+    if diff.abs() <= eps {
+        target
+    } else {
+        current + diff * t
+    }
+}
+
+fn damp_rect(current: Rect, target: Rect, t: f32, eps: f32) -> Rect {
+    Rect::new(
+        damp_towards(current.x, target.x, t, eps),
+        damp_towards(current.y, target.y, t, eps),
+        damp_towards(current.w, target.w, t, eps),
+        damp_towards(current.h, target.h, t, eps),
+    )
+}
+
+fn rects_close(a: Rect, b: Rect, eps: f32) -> bool {
+    (a.x - b.x).abs() <= eps
+        && (a.y - b.y).abs() <= eps
+        && (a.w - b.w).abs() <= eps
+        && (a.h - b.h).abs() <= eps
+}
+
+pub struct LaunchContext {
+    pub frame: Arc<RgbaFrame>,
+    pub initial_crop: Option<Rect>,
+    pub save_path: Option<PathBuf>,
+}
+
+static LAUNCH_CTX: OnceLock<Mutex<Option<LaunchContext>>> = OnceLock::new();
+
+pub fn store_launch_context(ctx: LaunchContext) {
+    let slot = LAUNCH_CTX.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(ctx);
+    }
+}
+
+fn take_launch_context() -> LaunchContext {
+    LAUNCH_CTX
+        .get()
+        .and_then(|s| s.lock().ok().and_then(|mut g| g.take()))
+        .expect("launch context must be stored before boot")
+}
+
+#[derive(Debug, Clone)]
+struct Toast {
+    text: String,
+    is_error: bool,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    KeyPressed(keyboard::Event),
+    SelectTool(ToolKind),
+    SelectColor(ColorRgba),
+    SelectStroke(f32),
+    ToggleBeautify,
+    SetCrop(Option<Rect>),
+    SelectFullScreen,
+    AddAnnotation(AnnotationKind),
+    TranslateAnnotation {
+        id: u64,
+        dx: f32,
+        dy: f32,
+    },
+    SelectAnnotation(Option<u64>),
+    DeleteSelected,
+    BeginTextInput(Point),
+    TextInputChanged(String),
+    CommitTextInput,
+    CancelTextInput,
+    Undo,
+    Redo,
+    ClearAnnotations,
+    CopyHexValue(String),
+    SnapMapReady(Arc<SnapMap>),
+    HoverBoxChanged(Option<Rect>),
+    AnimationFrame(Instant),
+    ToggleSnap,
+    OcrRegion,
+    OcrFinished(Result<String, String>),
+    PinImage,
+    PinFinished(Result<(), String>),
+    CopyAndExit,
+    SaveImage,
+    ExportFinished {
+        result: Result<String, String>,
+        exit_after: bool,
+    },
+    ToastTick,
+    Cancel,
+}
+
+pub struct App {
+    base_frame: Arc<RgbaFrame>,
+    display_handle: image::Handle,
+    snap_map: Arc<SnapMap>,
+    snap_enabled: bool,
+    doc: Document,
+    active_tool: ToolKind,
+    active_color: ColorRgba,
+    stroke_width: f32,
+    selected_annotation: Option<u64>,
+    beautify: bool,
+    pending_text: Option<(Point, String)>,
+    text_input_id: Id,
+    toast: Option<Toast>,
+    config: Config,
+    save_path: Option<PathBuf>,
+    busy_export: bool,
+    busy_ocr: bool,
+    tool_pill_x: f32,
+    tool_pill_w: f32,
+    stroke_pill_x: f32,
+    toolbar_slide: f32,
+    hover_box_target: Option<Rect>,
+    hover_box_anim: Option<Rect>,
+    last_frame: Option<Instant>,
+}
+
+fn blit_patch(dst: &mut RgbaFrame, patch: &RgbaFrame, dst_x: u32, dst_y: u32) {
+    let copy_w = patch.width.min(dst.width.saturating_sub(dst_x));
+    let copy_h = patch.height.min(dst.height.saturating_sub(dst_y));
+    let src_stride = (patch.width as usize) * 4;
+    let dst_stride = (dst.width as usize) * 4;
+    let row_bytes = (copy_w as usize) * 4;
+    for row in 0..copy_h as usize {
+        let src_start = row * src_stride;
+        let dst_start = ((dst_y as usize) + row) * dst_stride + (dst_x as usize) * 4;
+        dst.pixels[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&patch.pixels[src_start..src_start + row_bytes]);
+    }
+}
+
+impl App {
+    pub fn boot() -> (Self, Task<Message>) {
+        let ctx = take_launch_context();
+        let config = Config::load();
+        let active_color = ColorRgba::from_hex(&config.default_color_hex).unwrap_or(ColorRgba::RED);
+        let stroke_width = config.default_stroke.clamp(2.0, 12.0);
+        let beautify = config.beautify_frame;
+        let display_handle =
+            image::Handle::from_rgba(ctx.frame.width, ctx.frame.height, ctx.frame.pixels.clone());
+
+        let initial_tool = if ctx.initial_crop.is_some() {
+            ToolKind::Arrow
+        } else {
+            ToolKind::Select
+        };
+        let (tool_pill_x, tool_pill_w) = tool_slot_geometry(initial_tool);
+        let stroke_pill_x = stroke_slot_x(stroke_width);
+        let toolbar_slide = if ctx.initial_crop.is_some() { 1.0 } else { 0.0 };
+        let base_for_detect = Arc::clone(&ctx.frame);
+        let app = Self {
+            base_frame: ctx.frame,
+            display_handle,
+            snap_map: Arc::new(SnapMap::default()),
+            snap_enabled: true,
+            doc: Document::new(ctx.initial_crop),
+            active_tool: initial_tool,
+            active_color,
+            stroke_width,
+            selected_annotation: None,
+            beautify,
+            pending_text: None,
+            text_input_id: Id::new("reticle-text-input"),
+            toast: None,
+            config,
+            save_path: ctx.save_path,
+            busy_export: false,
+            busy_ocr: false,
+            tool_pill_x,
+            tool_pill_w,
+            stroke_pill_x,
+            toolbar_slide,
+            hover_box_target: None,
+            hover_box_anim: None,
+            last_frame: None,
+        };
+        let detect_task = Task::perform(
+            async move {
+                let map = tokio::task::spawn_blocking(move || SnapMap::detect(&base_for_detect))
+                    .await
+                    .unwrap_or_default();
+                Arc::new(map)
+            },
+            Message::SnapMapReady,
+        );
+        (app, detect_task)
+    }
+
+    pub fn title(&self) -> String {
+        "Reticle".to_string()
+    }
+
+    pub fn theme(&self) -> Theme {
+        theme::app_theme()
+    }
+
+    fn is_animating(&self) -> bool {
+        let (target_tx, target_tw) = tool_slot_geometry(self.active_tool);
+        let target_sx = stroke_slot_x(self.stroke_width);
+        let target_tb = if self.doc.crop.is_some() { 1.0 } else { 0.0 };
+        let ui_moving = (self.tool_pill_x - target_tx).abs() > 0.25
+            || (self.tool_pill_w - target_tw).abs() > 0.25
+            || (self.stroke_pill_x - target_sx).abs() > 0.25
+            || (self.toolbar_slide - target_tb).abs() > 0.005;
+        let box_moving = match (self.hover_box_anim, self.hover_box_target) {
+            (Some(cur), Some(tgt)) => !rects_close(cur, tgt, 0.35),
+            _ => false,
+        };
+        ui_moving || box_moving
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![iced::event::listen_with(|event, status, _id| {
+            if status != iced::event::Status::Ignored {
+                return None;
+            }
+            match event {
+                iced::Event::Keyboard(ev @ keyboard::Event::KeyPressed { .. }) => {
+                    Some(Message::KeyPressed(ev))
+                }
+                _ => None,
+            }
+        })];
+        if self.toast.is_some() {
+            subs.push(time::every(Duration::from_millis(400)).map(|_| Message::ToastTick));
+        }
+        if self.is_animating() {
+            subs.push(window::frames().map(Message::AnimationFrame));
+        }
+        Subscription::batch(subs)
+    }
+
+    fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            is_error,
+            expires_at: Instant::now() + std::time::Duration::from_secs(3),
+        });
+    }
+
+    fn has_privacy_filters(&self) -> bool {
+        self.doc.annotations.iter().any(|a| {
+            matches!(
+                a.kind,
+                AnnotationKind::Pixelate { .. } | AnnotationKind::Blur { .. }
+            )
+        })
+    }
+
+    fn rebuild_display_handle(&mut self) {
+        if !self.has_privacy_filters() {
+            self.display_handle = image::Handle::from_rgba(
+                self.base_frame.width,
+                self.base_frame.height,
+                self.base_frame.pixels.clone(),
+            );
+            return;
+        }
+        let mut baked = (*self.base_frame).clone();
+        for ann in &self.doc.annotations {
+            match ann.kind {
+                AnnotationKind::Pixelate { rect, block_size } => {
+                    if let Some((actual, patch)) = render::pixelate_region(&baked, rect, block_size)
+                    {
+                        blit_patch(&mut baked, &patch, actual.x as u32, actual.y as u32);
+                    }
+                }
+                AnnotationKind::Blur { rect, radius } => {
+                    if let Some((actual, patch)) = render::blur_region(&baked, rect, radius) {
+                        blit_patch(&mut baked, &patch, actual.x as u32, actual.y as u32);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.display_handle = image::Handle::from_rgba(baked.width, baked.height, baked.pixels);
+    }
+
+    fn export_style(&self) -> ExportStyle {
+        ExportStyle {
+            beautify: self.beautify,
+            padding: self.config.frame_padding,
+            corner_radius: self.config.frame_radius,
+        }
+    }
+
+    fn effective_crop(&self) -> Rect {
+        self.doc
+            .crop
+            .unwrap_or_else(|| self.base_frame.full_rect())
+            .clamp_to(self.base_frame.width, self.base_frame.height)
+    }
+
+    fn save_prefs(&self) {
+        let cfg = self.config.clone();
+        std::thread::spawn(move || {
+            let _ = cfg.save();
+        });
+    }
+
+    fn handle_key(&mut self, event: keyboard::Event) -> Task<Message> {
+        let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+            return Task::none();
+        };
+
+        if self.pending_text.is_some() {
+            if matches!(key, Key::Named(Named::Escape)) {
+                return self.update(Message::CancelTextInput);
+            }
+            return Task::none();
+        }
+
+        if matches!(key, Key::Named(Named::Escape)) {
+            return self.update(Message::Cancel);
+        }
+
+        if modifiers.control() {
+            if let Key::Character(ref c) = key {
+                match c.to_ascii_lowercase().as_str() {
+                    "c" => return self.update(Message::CopyAndExit),
+                    "s" => return self.update(Message::SaveImage),
+                    "o" => return self.update(Message::OcrRegion),
+                    "p" => return self.update(Message::PinImage),
+                    "a" => return self.update(Message::SelectFullScreen),
+                    "z" if modifiers.shift() => return self.update(Message::Redo),
+                    "z" => return self.update(Message::Undo),
+                    "y" => return self.update(Message::Redo),
+                    _ => {}
+                }
+            }
+            return Task::none();
+        }
+
+        match key {
+            Key::Named(Named::Enter) => self.update(Message::CopyAndExit),
+            Key::Named(Named::Delete | Named::Backspace) => self.update(Message::DeleteSelected),
+            Key::Named(Named::ArrowLeft) => {
+                self.nudge_crop(if modifiers.shift() { -10.0 } else { -1.0 }, 0.0)
+            }
+            Key::Named(Named::ArrowRight) => {
+                self.nudge_crop(if modifiers.shift() { 10.0 } else { 1.0 }, 0.0)
+            }
+            Key::Named(Named::ArrowUp) => {
+                self.nudge_crop(0.0, if modifiers.shift() { -10.0 } else { -1.0 })
+            }
+            Key::Named(Named::ArrowDown) => {
+                self.nudge_crop(0.0, if modifiers.shift() { 10.0 } else { 1.0 })
+            }
+            Key::Character(ref c) => match c.to_ascii_lowercase().as_str() {
+                "1" | "v" => self.update(Message::SelectTool(ToolKind::Select)),
+                "2" | "a" => self.update(Message::SelectTool(ToolKind::Arrow)),
+                "3" | "r" => self.update(Message::SelectTool(ToolKind::Rect)),
+                "4" | "h" => self.update(Message::SelectTool(ToolKind::Highlight)),
+                "5" | "p" => self.update(Message::SelectTool(ToolKind::Pixelate)),
+                "6" | "b" => self.update(Message::SelectTool(ToolKind::Blur)),
+                "7" | "n" => self.update(Message::SelectTool(ToolKind::Callout)),
+                "8" | "f" => self.update(Message::SelectTool(ToolKind::Freehand)),
+                "9" | "t" => self.update(Message::SelectTool(ToolKind::Text)),
+                "g" => self.update(Message::ToggleBeautify),
+                "o" => self.update(Message::OcrRegion),
+                "s" => self.update(Message::ToggleSnap),
+                _ => Task::none(),
+            },
+            _ => Task::none(),
+        }
+    }
+
+    fn nudge_crop(&mut self, dx: f32, dy: f32) -> Task<Message> {
+        if let Some(crop) = self.doc.crop {
+            let max_x = (self.base_frame.width as f32 - crop.w).max(0.0);
+            let max_y = (self.base_frame.height as f32 - crop.h).max(0.0);
+            self.doc.crop = Some(Rect::new(
+                (crop.x + dx).clamp(0.0, max_x),
+                (crop.y + dy).clamp(0.0, max_y),
+                crop.w,
+                crop.h,
+            ));
+        }
+        Task::none()
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::KeyPressed(ev) => self.handle_key(ev),
+            Message::SelectTool(tool) => {
+                self.active_tool = tool;
+                if tool != ToolKind::Select {
+                    self.selected_annotation = None;
+                }
+                if tool != ToolKind::Text {
+                    self.pending_text = None;
+                }
+                Task::none()
+            }
+            Message::SelectColor(color) => {
+                self.active_color = color;
+                self.config.default_color_hex = color.to_hex();
+                self.save_prefs();
+                Task::none()
+            }
+            Message::SelectStroke(width) => {
+                self.stroke_width = width;
+                self.config.default_stroke = width;
+                self.save_prefs();
+                Task::none()
+            }
+            Message::ToggleBeautify => {
+                self.beautify = !self.beautify;
+                self.config.beautify_frame = self.beautify;
+                self.save_prefs();
+                Task::none()
+            }
+            Message::SetCrop(crop) => {
+                let first_crop = self.doc.crop.is_none() && crop.is_some();
+                self.doc.crop = crop;
+                if crop.is_some() {
+                    self.hover_box_target = None;
+                    self.hover_box_anim = None;
+                } else {
+                    self.toolbar_slide = 0.0;
+                }
+                if first_crop && self.active_tool == ToolKind::Select {
+                    self.active_tool = ToolKind::Arrow;
+                }
+                Task::none()
+            }
+            Message::SelectFullScreen => {
+                self.doc.crop = Some(self.base_frame.full_rect());
+                self.hover_box_target = None;
+                self.hover_box_anim = None;
+                if self.active_tool == ToolKind::Select {
+                    self.active_tool = ToolKind::Arrow;
+                }
+                Task::none()
+            }
+            Message::AddAnnotation(kind) => {
+                let is_privacy = matches!(
+                    kind,
+                    AnnotationKind::Pixelate { .. } | AnnotationKind::Blur { .. }
+                );
+                self.doc
+                    .push_annotation(self.active_color, self.stroke_width, kind);
+                if is_privacy {
+                    self.rebuild_display_handle();
+                }
+                self.selected_annotation = None;
+                Task::none()
+            }
+            Message::TranslateAnnotation { id, dx, dy } => {
+                let is_privacy = self.doc.annotations.iter().any(|a| {
+                    a.id == id
+                        && matches!(
+                            a.kind,
+                            AnnotationKind::Pixelate { .. } | AnnotationKind::Blur { .. }
+                        )
+                });
+                self.doc.snapshot();
+                self.doc.translate(id, dx, dy);
+                if is_privacy {
+                    self.rebuild_display_handle();
+                }
+                Task::none()
+            }
+            Message::SelectAnnotation(id) => {
+                self.selected_annotation = id;
+                Task::none()
+            }
+            Message::DeleteSelected => {
+                if let Some(id) = self.selected_annotation.take() {
+                    let is_privacy = self.doc.annotations.iter().any(|a| {
+                        a.id == id
+                            && matches!(
+                                a.kind,
+                                AnnotationKind::Pixelate { .. } | AnnotationKind::Blur { .. }
+                            )
+                    });
+                    self.doc.remove(id);
+                    if is_privacy {
+                        self.rebuild_display_handle();
+                    }
+                }
+                Task::none()
+            }
+            Message::BeginTextInput(pos) => {
+                self.pending_text = Some((pos, String::new()));
+                operation::focus(self.text_input_id.clone())
+            }
+            Message::TextInputChanged(val) => {
+                if let Some((_, ref mut s)) = self.pending_text {
+                    *s = val;
+                }
+                Task::none()
+            }
+            Message::CommitTextInput => {
+                if let Some((pos, content)) = self.pending_text.take()
+                    && !content.trim().is_empty()
+                {
+                    let font_size = (self.stroke_width * 3.5 + 8.0).clamp(14.0, 42.0);
+                    self.doc.push_annotation(
+                        self.active_color,
+                        self.stroke_width,
+                        AnnotationKind::Text {
+                            pos,
+                            content: content.trim().to_string(),
+                            font_size,
+                        },
+                    );
+                }
+                Task::none()
+            }
+            Message::CancelTextInput => {
+                self.pending_text = None;
+                Task::none()
+            }
+            Message::Undo => {
+                let had_privacy = self.has_privacy_filters();
+                if self.doc.undo() {
+                    self.selected_annotation = None;
+                    if had_privacy || self.has_privacy_filters() {
+                        self.rebuild_display_handle();
+                    }
+                }
+                Task::none()
+            }
+            Message::Redo => {
+                let had_privacy = self.has_privacy_filters();
+                if self.doc.redo() {
+                    self.selected_annotation = None;
+                    if had_privacy || self.has_privacy_filters() {
+                        self.rebuild_display_handle();
+                    }
+                }
+                Task::none()
+            }
+            Message::ClearAnnotations => {
+                let had_privacy = self.has_privacy_filters();
+                self.doc.clear();
+                self.selected_annotation = None;
+                if had_privacy {
+                    self.rebuild_display_handle();
+                }
+                Task::none()
+            }
+            Message::CopyHexValue(hex) => {
+                match output::copy_text_to_clipboard(&hex) {
+                    Ok(()) => self.set_toast(format!("Copied {hex}"), false),
+                    Err(err) => self.set_toast(format!("Copy failed: {err}"), true),
+                }
+                Task::none()
+            }
+            Message::SnapMapReady(map) => {
+                self.snap_map = map;
+                Task::none()
+            }
+            Message::HoverBoxChanged(next) => {
+                self.hover_box_target = next;
+                match next {
+                    None => {
+                        self.hover_box_anim = None;
+                    }
+                    Some(_) if self.hover_box_anim.is_none() => {
+                        self.hover_box_anim = next;
+                    }
+                    Some(_) => {}
+                }
+                Task::none()
+            }
+            Message::AnimationFrame(now) => {
+                let dt = self
+                    .last_frame
+                    .map(|prev| (now - prev).as_secs_f32())
+                    .unwrap_or(1.0 / 120.0)
+                    .clamp(0.001, 0.05);
+                self.last_frame = Some(now);
+                let t_ui = 1.0 - (-dt * 26.0_f32).exp();
+                let t_box = 1.0 - (-dt * 24.0_f32).exp();
+
+                let (target_tx, target_tw) = tool_slot_geometry(self.active_tool);
+                self.tool_pill_x = damp_towards(self.tool_pill_x, target_tx, t_ui, 0.25);
+                self.tool_pill_w = damp_towards(self.tool_pill_w, target_tw, t_ui, 0.25);
+
+                let target_sx = stroke_slot_x(self.stroke_width);
+                self.stroke_pill_x = damp_towards(self.stroke_pill_x, target_sx, t_ui, 0.25);
+
+                let target_tb = if self.doc.crop.is_some() { 1.0 } else { 0.0 };
+                self.toolbar_slide = damp_towards(self.toolbar_slide, target_tb, t_ui, 0.005);
+
+                if let (Some(cur), Some(tgt)) = (self.hover_box_anim, self.hover_box_target) {
+                    self.hover_box_anim = Some(damp_rect(cur, tgt, t_box, 0.35));
+                }
+
+                if !self.is_animating() {
+                    self.last_frame = None;
+                }
+                Task::none()
+            }
+            Message::ToggleSnap => {
+                self.snap_enabled = !self.snap_enabled;
+                self.set_toast(
+                    if self.snap_enabled {
+                        "Snap on"
+                    } else {
+                        "Snap off"
+                    },
+                    false,
+                );
+                Task::none()
+            }
+            Message::OcrRegion => {
+                if self.busy_ocr {
+                    return Task::none();
+                }
+                self.busy_ocr = true;
+                let base = Arc::clone(&self.base_frame);
+                let crop = self.effective_crop();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let cropped = base.crop(crop);
+                            let extracted = ocr::extract_text(&cropped)?;
+                            if extracted.is_empty() {
+                                return Err("No text detected".to_string());
+                            }
+                            output::copy_text_to_clipboard(&extracted)
+                                .map_err(|e| format!("Copy failed: {e}"))?;
+                            let lines = extracted.lines().count();
+                            let msg = if lines > 1 {
+                                format!("Copied {lines} lines")
+                            } else {
+                                format!("Copied {} chars", extracted.chars().count())
+                            };
+                            Ok::<String, String>(msg)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    },
+                    Message::OcrFinished,
+                )
+            }
+            Message::OcrFinished(res) => {
+                self.busy_ocr = false;
+                match res {
+                    Ok(msg) => self.set_toast(msg, false),
+                    Err(err) => self.set_toast(err, true),
+                }
+                Task::none()
+            }
+            Message::PinImage => {
+                if self.busy_export {
+                    return Task::none();
+                }
+                self.busy_export = true;
+                let base = Arc::clone(&self.base_frame);
+                let crop = self.effective_crop();
+                let anns = self.doc.annotations.clone();
+                let style = self.export_style();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            spawn_pinned_preview(&base, crop, &anns, style)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    },
+                    Message::PinFinished,
+                )
+            }
+            Message::PinFinished(res) => {
+                self.busy_export = false;
+                match res {
+                    Ok(()) => iced::exit(),
+                    Err(err) => {
+                        self.set_toast(err, true);
+                        Task::none()
+                    }
+                }
+            }
+            Message::CopyAndExit => {
+                if self.busy_export {
+                    return Task::none();
+                }
+                self.busy_export = true;
+                let base = Arc::clone(&self.base_frame);
+                let crop = self.effective_crop();
+                let anns = self.doc.annotations.clone();
+                let style = self.export_style();
+                let exit_after = self.config.copy_exits;
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let rendered = render::render_export(&base, crop, &anns, style);
+                            let png = output::encode_png(&rendered)?;
+                            output::copy_png_to_clipboard(&png, &rendered)?;
+                            Ok::<String, std::io::Error>("Copied to clipboard".to_string())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::ExportFinished { result, exit_after },
+                )
+            }
+            Message::SaveImage => {
+                if self.busy_export {
+                    return Task::none();
+                }
+                self.busy_export = true;
+                let base = Arc::clone(&self.base_frame);
+                let crop = self.effective_crop();
+                let anns = self.doc.annotations.clone();
+                let style = self.export_style();
+                let dir = self.config.effective_save_dir();
+                let explicit = self.save_path.clone();
+                let exit_after = self.config.save_exits;
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let rendered = render::render_export(&base, crop, &anns, style);
+                            let png = output::encode_png(&rendered)?;
+                            let saved = output::save_png(&png, &dir, explicit.as_deref())?;
+                            Ok::<String, std::io::Error>(format!("Saved {}", saved.display()))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::ExportFinished { result, exit_after },
+                )
+            }
+            Message::ExportFinished { result, exit_after } => {
+                self.busy_export = false;
+                match result {
+                    Ok(msg) => {
+                        if exit_after {
+                            return iced::exit();
+                        }
+                        self.set_toast(msg, false);
+                    }
+                    Err(err) => {
+                        self.set_toast(err, true);
+                    }
+                }
+                Task::none()
+            }
+            Message::ToastTick => {
+                if self
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| Instant::now() >= t.expires_at)
+                {
+                    self.toast = None;
+                }
+                Task::none()
+            }
+            Message::Cancel => iced::exit(),
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let base_layer = container(
+            image(self.display_handle.clone())
+                .width(Fill)
+                .height(Fill)
+                .content_fit(ContentFit::Contain),
+        )
+        .width(Fill)
+        .height(Fill)
+        .style(theme::dark_backdrop());
+
+        let canvas_layer = canvas(ReticleCanvas {
+            base_frame: &self.base_frame,
+            snap_map: &self.snap_map,
+            snap_enabled: self.snap_enabled,
+            doc: &self.doc,
+            active_tool: self.active_tool,
+            active_color: self.active_color,
+            stroke_width: self.stroke_width,
+            selected_annotation: self.selected_annotation,
+            pending_text_pos: self.pending_text.as_ref().map(|(p, _)| *p),
+            beautify: self.beautify,
+            frame_radius: self.config.frame_radius,
+            hover_box_anim: self.hover_box_anim,
+        })
+        .width(Fill)
+        .height(Fill);
+
+        let mut overlay = column![].width(Fill).height(Fill);
+
+        // Hide the top toolbar while dragging the initial region so nothing obstructs capture.
+        if self.doc.crop.is_some() {
+            overlay = overlay.push(
+                container(self.view_top_toolbar())
+                    .width(Fill)
+                    .center_x(Fill)
+                    .padding(Padding {
+                        top: 2.0 + 12.0 * self.toolbar_slide,
+                        right: 14.0,
+                        bottom: 0.0,
+                        left: 14.0,
+                    }),
+            );
+        }
+
+        overlay = overlay.push(space().height(Fill));
+
+        if let Some((_, ref draft)) = self.pending_text {
+            let prompt = container(
+                row![
+                    text_input("Type label and press Enter…", draft)
+                        .id(self.text_input_id.clone())
+                        .on_input(Message::TextInputChanged)
+                        .on_submit(Message::CommitTextInput)
+                        .size(13)
+                        .padding([6, 10])
+                        .style(theme::form_input())
+                        .width(260),
+                    button(text("Add").size(12).font(medium_font()))
+                        .padding([6, 12])
+                        .style(theme::primary_button())
+                        .on_press(Message::CommitTextInput),
+                    button(
+                        row![text("Cancel").size(12), kbd("Esc")]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([5, 9])
+                    .style(theme::subtle_button())
+                    .on_press(Message::CancelTextInput),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding(8)
+            .style(theme::toolbar_pill());
+
+            overlay = overlay
+                .push(container(prompt).width(Fill).center_x(Fill))
+                .push(space().height(10));
+        }
+
+        overlay = overlay.push(
+            container(self.view_bottom_bar())
+                .width(Fill)
+                .center_x(Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 14.0,
+                    bottom: 14.0,
+                    left: 14.0,
+                }),
+        );
+
+        stack![base_layer, canvas_layer, overlay]
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    fn view_top_toolbar(&self) -> Element<'_, Message> {
+        let mut tools_row = row![].spacing(TOOL_SPACING).align_y(Alignment::Center);
+        for (idx, tool) in ToolKind::ALL.into_iter().enumerate() {
+            let active = self.active_tool == tool;
+            let weight = if active {
+                font::Weight::Medium
+            } else {
+                font::Weight::Normal
+            };
+            let w = TOOL_SLOT_WIDTHS[idx];
+            tools_row = tools_row.push(
+                button(
+                    container(text(tool.label()).size(11.5).font(Font {
+                        weight,
+                        ..Font::DEFAULT
+                    }))
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill),
+                )
+                .width(w)
+                .height(SLOT_HEIGHT)
+                .padding(0)
+                .style(theme::slot_button(active))
+                .on_press(Message::SelectTool(tool)),
+            );
+        }
+        let tool_pill_layer = row![
+            space().width(self.tool_pill_x.max(0.0)),
+            container(space().width(self.tool_pill_w.max(1.0)).height(SLOT_HEIGHT))
+                .style(theme::sliding_pill()),
+        ]
+        .align_y(Alignment::Center);
+        let tools = stack![tools_row].push_under(tool_pill_layer);
+
+        let mut swatches = row![].spacing(3).align_y(Alignment::Center);
+        for color in theme::SWATCH_COLORS {
+            let selected = self.active_color == color;
+            swatches = swatches.push(
+                container(
+                    button(space().width(14).height(14))
+                        .padding(0)
+                        .width(14)
+                        .height(14)
+                        .style(theme::swatch_dot(color))
+                        .on_press(Message::SelectColor(color)),
+                )
+                .padding(2)
+                .style(theme::swatch_ring(selected)),
+            );
+        }
+
+        let mut strokes_row = row![].spacing(STROKE_SPACING).align_y(Alignment::Center);
+        for (label, width) in [("S", 2.5_f32), ("M", 4.0), ("L", 7.0)] {
+            let active = (self.stroke_width - width).abs() < 0.25;
+            strokes_row = strokes_row.push(
+                button(
+                    container(text(label).size(11).font(if active {
+                        medium_font()
+                    } else {
+                        Font::DEFAULT
+                    }))
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill),
+                )
+                .width(STROKE_SLOT_WIDTH)
+                .height(SLOT_HEIGHT)
+                .padding(0)
+                .style(theme::slot_button(active))
+                .on_press(Message::SelectStroke(width)),
+            );
+        }
+        let stroke_pill_layer = row![
+            space().width(self.stroke_pill_x.max(0.0)),
+            container(space().width(STROKE_SLOT_WIDTH).height(SLOT_HEIGHT))
+                .style(theme::sliding_pill()),
+        ]
+        .align_y(Alignment::Center);
+        let strokes = stack![strokes_row].push_under(stroke_pill_layer);
+
+        let undo_enabled = self.doc.can_undo();
+        let undo_btn = button(text("Undo").size(11.5))
+            .padding([5, 8])
+            .style(theme::ghost_button(undo_enabled));
+        let undo_btn = if undo_enabled {
+            undo_btn.on_press(Message::Undo)
+        } else {
+            undo_btn
+        };
+
+        let redo_enabled = self.doc.can_redo();
+        let redo_btn = button(text("Redo").size(11.5))
+            .padding([5, 8])
+            .style(theme::ghost_button(redo_enabled));
+        let redo_btn = if redo_enabled {
+            redo_btn.on_press(Message::Redo)
+        } else {
+            redo_btn
+        };
+
+        let clear_enabled = !self.doc.annotations.is_empty();
+        let clear_btn = button(text("Clear").size(11.5))
+            .padding([5, 8])
+            .style(theme::ghost_button(clear_enabled));
+        let clear_btn = if clear_enabled {
+            clear_btn.on_press(Message::ClearAnnotations)
+        } else {
+            clear_btn
+        };
+
+        let actions = row![
+            button(text("Frame").size(11.5).font(if self.beautify {
+                medium_font()
+            } else {
+                Font::DEFAULT
+            }))
+            .padding([5, 9])
+            .style(theme::pill_button(self.beautify))
+            .on_press(Message::ToggleBeautify),
+            undo_btn,
+            redo_btn,
+            clear_btn,
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+        let bar = row![
+            tools,
+            v_divider(),
+            swatches,
+            v_divider(),
+            strokes,
+            v_divider(),
+            actions,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        container(bar)
+            .padding([6, 10])
+            .style(theme::toolbar_pill())
+            .into()
+    }
+
+    fn view_bottom_bar(&self) -> Element<'_, Message> {
+        let left: Element<'_, Message> = if let Some(toast) = &self.toast {
+            let color = if toast.is_error {
+                theme::DANGER
+            } else {
+                theme::SUCCESS
+            };
+            text(&toast.text).size(12).color(color).into()
+        } else if let Some(crop) = self.doc.crop {
+            let mut info = row![
+                container(
+                    text(format!(
+                        "{} × {}",
+                        crop.w.round() as u32,
+                        crop.h.round() as u32
+                    ))
+                    .size(11.5)
+                    .font(Font::MONOSPACE)
+                    .color(theme::TEXT),
+                )
+                .padding([3, 7])
+                .style(theme::badge_chip()),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if self.beautify {
+                info = info.push(
+                    container(text("Frame").size(10.5).color(theme::MUTED))
+                        .padding([3, 6])
+                        .style(theme::badge_chip()),
+                );
+            }
+
+            let count = self.doc.annotations.len();
+            if count > 0 {
+                let noun = if count == 1 { "edit" } else { "edits" };
+                info = info.push(text(format!("{count} {noun}")).size(11).color(theme::MUTED));
+            }
+
+            if self.selected_annotation.is_some() {
+                info = info.push(key_hint("Del", "Delete"));
+            }
+
+            info.into()
+        } else {
+            let mut hints = row![].spacing(12).align_y(Alignment::Center);
+            if self.snap_enabled && self.snap_map.has_data() {
+                hints = hints
+                    .push(key_hint("Click", "Snap box"))
+                    .push(key_hint("Drag", "Select"))
+                    .push(key_hint("Scroll", "Cycle"))
+                    .push(key_hint("X", "Hex"));
+            } else {
+                hints = hints
+                    .push(key_hint("Drag", "Select"))
+                    .push(key_hint("↵", "Full screen"))
+                    .push(key_hint("X", "Copy hex"));
+            }
+            hints.into()
+        };
+
+        let mut right = row![].spacing(6).align_y(Alignment::Center);
+        if self.doc.crop.is_some() {
+            right = right.push(
+                button(
+                    row![
+                        text(if self.busy_ocr { "Reading…" } else { "OCR" }).size(11.5),
+                        kbd("O"),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 9])
+                .style(theme::subtle_button())
+                .on_press(Message::OcrRegion),
+            );
+            right = right.push(
+                button(
+                    row![text("Pin").size(11.5), kbd("Ctrl+P")]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .padding([5, 9])
+                .style(theme::subtle_button())
+                .on_press(Message::PinImage),
+            );
+            right = right.push(
+                button(
+                    row![text("Full").size(11.5), kbd("Ctrl+A")]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .padding([5, 9])
+                .style(theme::subtle_button())
+                .on_press(Message::SelectFullScreen),
+            );
+            right = right.push(
+                button(
+                    row![
+                        text(if self.busy_export {
+                            "Saving…"
+                        } else {
+                            "Save"
+                        })
+                        .size(11.5),
+                        kbd("Ctrl+S"),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 9])
+                .style(theme::subtle_button())
+                .on_press(Message::SaveImage),
+            );
+            right = right.push(
+                button(
+                    row![
+                        text(if self.busy_export {
+                            "Copying…"
+                        } else {
+                            "Copy"
+                        })
+                        .size(11.5)
+                        .font(medium_font()),
+                        kbd_on_accent("↵"),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 11])
+                .style(theme::primary_button())
+                .on_press(Message::CopyAndExit),
+            );
+        } else {
+            right = right.push(
+                button(
+                    row![
+                        text(if self.busy_export {
+                            "Copying…"
+                        } else {
+                            "Copy full"
+                        })
+                        .size(11.5)
+                        .font(medium_font()),
+                        kbd_on_accent("↵"),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(theme::primary_button())
+                .on_press(Message::CopyAndExit),
+            );
+        }
+
+        right = right.push(
+            button(
+                row![text("Cancel").size(11.5), kbd("Esc")]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .padding([5, 9])
+            .style(theme::subtle_button())
+            .on_press(Message::Cancel),
+        );
+
+        let bar = row![left, v_divider(), right]
+            .spacing(12)
+            .align_y(Alignment::Center);
+
+        container(bar)
+            .padding([6, 10])
+            .style(theme::toolbar_pill())
+            .into()
+    }
+}
+
+fn spawn_pinned_preview(
+    base: &RgbaFrame,
+    crop: Rect,
+    anns: &[reticle_core::annotations::Annotation],
+    style: ExportStyle,
+) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let rendered = render::render_export(base, crop, anns, style);
+    let png = output::encode_png(&rendered).map_err(|e| format!("PNG encode failed: {e}"))?;
+    let path = std::env::temp_dir().join(format!(
+        "reticle-pin-{}-{}.png",
+        std::process::id(),
+        reticle_core::now_unix_secs()
+    ));
+    reticle_core::write_file_atomic(&path, &png).map_err(|e| format!("Pin write failed: {e}"))?;
+
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot find reticle binary: {e}"))?;
+    let path_str = path.to_string_lossy();
+
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("UMBRIEL_SOCKET").is_some() {
+        let exe_str = exe.to_string_lossy();
+        if let Ok(status) = Command::new("umbriel")
+            .args([
+                "msg",
+                "spawn-floating",
+                &exe_str,
+                "--pin",
+                &path_str,
+                "--cleanup",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            && status.success()
+        {
+            return Ok(());
+        }
+    }
+
+    Command::new(&exe)
+        .args(["--pin", &path_str, "--cleanup"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn pin window: {e}"))?;
+    Ok(())
+}
+
+fn medium_font() -> Font {
+    Font {
+        weight: font::Weight::Medium,
+        ..Font::DEFAULT
+    }
+}
+
+fn kbd<'a>(key: &'a str) -> Element<'a, Message> {
+    container(text(key).size(10).font(medium_font()))
+        .padding(Padding::from([2, 5]))
+        .style(theme::kbd_chip())
+        .into()
+}
+
+fn kbd_on_accent<'a>(key: &'a str) -> Element<'a, Message> {
+    container(
+        text(key)
+            .size(10)
+            .font(medium_font())
+            .color(theme::ON_ACCENT),
+    )
+    .padding(Padding::from([2, 5]))
+    .style(theme::kbd_chip_on_accent())
+    .into()
+}
+
+fn key_hint<'a>(key: &'a str, label: &'a str) -> Element<'a, Message> {
+    row![kbd(key), text(label).size(11).color(theme::MUTED)]
+        .spacing(5)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn v_divider<'a>() -> Element<'a, Message> {
+    container(space().width(1).height(18))
+        .style(theme::vertical_divider())
+        .into()
+}
+
+pub fn window_settings(fullscreen: bool, width: u32, height: u32) -> window::Settings {
+    let w = (width as f32).clamp(640.0, 1440.0);
+    let h = (height as f32).clamp(420.0, 900.0);
+    window::Settings {
+        size: iced::Size::new(w, h),
+        fullscreen,
+        decorations: !fullscreen,
+        resizable: !fullscreen,
+        position: window::Position::Centered,
+        level: if fullscreen {
+            window::Level::AlwaysOnTop
+        } else {
+            window::Level::Normal
+        },
+        icon: crate::icons::app_window_icon(),
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "io.github.novakr12.Reticle".to_string(),
+            ..Default::default()
+        },
+        ..window::Settings::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_slot_geometry_is_monotonic_and_matches_widths() {
+        let mut prev_end = -TOOL_SPACING;
+        for (idx, tool) in ToolKind::ALL.into_iter().enumerate() {
+            let (x, w) = tool_slot_geometry(tool);
+            assert!((w - TOOL_SLOT_WIDTHS[idx]).abs() < 1e-4);
+            assert!((x - (prev_end + TOOL_SPACING)).abs() < 1e-4);
+            prev_end = x + w;
+        }
+    }
+
+    #[test]
+    fn damp_towards_and_damp_rect_converge_and_snap() {
+        let mid = damp_towards(0.0, 100.0, 0.5, 0.25);
+        assert!((mid - 50.0).abs() < 1e-4);
+        assert_eq!(damp_towards(99.8, 100.0, 0.5, 0.25), 100.0);
+
+        let a = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let b = Rect::new(20.0, 10.0, 200.0, 90.0);
+        let stepped = damp_rect(a, b, 0.5, 0.35);
+        assert!((stepped.x - 10.0).abs() < 1e-4);
+        assert!((stepped.w - 150.0).abs() < 1e-4);
+        assert!(!rects_close(stepped, b, 0.35));
+
+        let almost = Rect::new(19.9, 10.1, 200.2, 89.8);
+        assert!(rects_close(almost, b, 0.35));
+        assert_eq!(damp_rect(almost, b, 0.5, 0.35), b);
+    }
+}

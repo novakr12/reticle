@@ -1,0 +1,27 @@
+[workspace]
+members = [".", "core"]
+resolver = "3"
+
+[package]
+name = "reticle"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, local-first screenshot and annotation tool for Wayland and Windows"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/novakr12/reticle"
+publish = false
+
+[dependencies]
+reticle-core = { path = "core" }
+iced = { version = "0.14", default-features = false, features = [
+    "canvas",
+    "crisp",
+    "image-without-codecs",
+    "tiny-skia",
+    "tokio",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+resvg = { version = "0.48", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

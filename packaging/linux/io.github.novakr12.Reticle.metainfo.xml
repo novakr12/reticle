@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.novakr12.Reticle</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <name>Reticle</name>
+  <summary>Fast screenshot, annotation, OCR, and pinned preview tool</summary>
+  <developer id="io.github.novakr12">
+    <name>novakr12</name>
+  </developer>
+  <description>
+    <p>
+      Reticle is a lightweight, local-first screenshot and annotation tool built in
+      Rust with iced and tiny-skia. Capture regions or full screens with smart window
+      and inner UI box snapping, annotate with non-destructive vector tools, extract
+      text offline with OCR, and pin crops as always-on-top floating previews.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.novakr12.Reticle.desktop</launchable>
+  <url type="homepage">https://github.com/novakr12/reticle</url>
+  <url type="bugtracker">https://github.com/novakr12/reticle/issues</url>
+  <categories>
+    <category>Graphics</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-21">
+      <description>
+        <p>Initial release of Reticle with smart window/UI box snapping, vector annotations, local offline OCR, and pinned floating previews.</p>
+      </description>
+    </release>
+  </releases>
+</component>

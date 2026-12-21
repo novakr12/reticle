@@ -1,0 +1,76 @@
+%global debug_package %{nil}
+%global _lto_cflags %{nil}
+
+Name:           reticle
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
+
+License:        AGPL-3.0-or-later
+URL:            https://github.com/novakr12/reticle
+Source0:        %{name}-%{version}.tar.gz
+Source1:        %{name}-%{version}-vendor.tar.zst
+
+ExclusiveArch:  x86_64 aarch64
+
+BuildRequires:  cargo
+BuildRequires:  rust
+BuildRequires:  gcc
+BuildRequires:  desktop-file-utils
+BuildRequires:  zstd
+
+Requires:       hicolor-icon-theme
+Recommends:     wl-clipboard
+Recommends:     tesseract-libs
+Recommends:     tesseract-langpack-eng
+
+%description
+Reticle is a lightweight, local-first screenshot and annotation tool built in
+Rust with iced and tiny-skia. Capture regions or full screens with smart window
+and inner UI box snapping, annotate with non-destructive vector tools, extract
+text offline with OCR, and pin crops as always-on-top floating previews.
+
+%prep
+%autosetup -n %{name}-%{version}
+rm -rf ../cargo-vendor ../cargo-home
+tar --zstd -xf %{SOURCE1} -C ..
+mkdir -p ../cargo-home
+cat > ../cargo-home/config.toml << EOF
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "$(cd ../cargo-vendor && pwd)"
+EOF
+
+%build
+unset CFLAGS CXXFLAGS LDFLAGS
+export CARGO_HOME="$(cd ../cargo-home && pwd)"
+export CARGO_NET_OFFLINE=true
+cargo build --release --locked --offline
+
+%install
+install -Dm755 target/release/reticle \
+  %{buildroot}%{_bindir}/reticle
+install -Dm644 packaging/linux/io.github.novakr12.Reticle.desktop \
+  %{buildroot}%{_datadir}/applications/io.github.novakr12.Reticle.desktop
+install -Dm644 packaging/linux/io.github.novakr12.Reticle.metainfo.xml \
+  %{buildroot}%{_datadir}/metainfo/io.github.novakr12.Reticle.metainfo.xml
+install -Dm644 assets/reticle.svg \
+  %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
+
+%check
+desktop-file-validate \
+  %{buildroot}%{_datadir}/applications/io.github.novakr12.Reticle.desktop
+
+%files
+%license LICENSE
+%doc README.md
+%{_bindir}/reticle
+%{_datadir}/applications/io.github.novakr12.Reticle.desktop
+%{_datadir}/metainfo/io.github.novakr12.Reticle.metainfo.xml
+%{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
+
+%changelog
+* Mon Dec 21 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.0-1
+- Initial release of Reticle

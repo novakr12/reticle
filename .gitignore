@@ -1,0 +1,7 @@
+/target
+/dist
+*.png
+*.jpg
+*.jpeg
+*.webp
+.DS_Store

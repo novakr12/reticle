@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Reticle
+Comment=Fast screenshot, annotation, OCR, and pinned preview tool
+Exec=reticle
+Icon=io.github.novakr12.Reticle
+Terminal=false
+Categories=Graphics;
+Keywords=screenshot;capture;annotate;ocr;pin;wayland;
+StartupWMClass=io.github.novakr12.Reticle

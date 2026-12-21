@@ -1,0 +1,47 @@
+pkgname=reticle
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Fast screenshot, annotation, OCR, and pinned preview tool'
+arch=('x86_64' 'aarch64')
+url='https://github.com/novakr12/reticle'
+license=('AGPL-3.0-or-later')
+depends=(
+  'glibc'
+  'gcc-libs'
+  'hicolor-icon-theme'
+)
+optdepends=(
+  'wl-clipboard: Wayland clipboard integration'
+  'tesseract: offline OCR text extraction'
+  'tesseract-data-eng: English language data for OCR'
+)
+makedepends=('cargo')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/reticle \
+    "$pkgdir/usr/bin/reticle"
+  install -Dm644 packaging/linux/io.github.novakr12.Reticle.desktop \
+    "$pkgdir/usr/share/applications/io.github.novakr12.Reticle.desktop"
+  install -Dm644 packaging/linux/io.github.novakr12.Reticle.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/io.github.novakr12.Reticle.metainfo.xml"
+  install -Dm644 assets/reticle.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

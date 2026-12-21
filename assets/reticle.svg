@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="#0F0F13" stroke="#2D2D36" stroke-width="4"/>
+  <!-- Corner crop brackets -->
+  <path d="M28 48V34a6 6 0 0 1 6-6h14" fill="none" stroke="#F4F4F5" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M80 28h14a6 6 0 0 1 6 6v14" fill="none" stroke="#F4F4F5" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M100 80v14a6 6 0 0 1-6 6H80" fill="none" stroke="#F4F4F5" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M48 100H34a6 6 0 0 1-6-6V80" fill="none" stroke="#F4F4F5" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Subtle crosshair ticks -->
+  <line x1="64" y1="40" x2="64" y2="50" stroke="#71717A" stroke-width="4" stroke-linecap="round"/>
+  <line x1="64" y1="78" x2="64" y2="88" stroke="#71717A" stroke-width="4" stroke-linecap="round"/>
+  <line x1="40" y1="64" x2="50" y2="64" stroke="#71717A" stroke-width="4" stroke-linecap="round"/>
+  <line x1="78" y1="64" x2="88" y2="64" stroke="#71717A" stroke-width="4" stroke-linecap="round"/>
+  <!-- Center reticle dot -->
+  <circle cx="64" cy="64" r="7" fill="#EF4444"/>
+</svg>

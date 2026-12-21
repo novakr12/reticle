@@ -1,0 +1,33 @@
+[package]
+name = "reticle-core"
+version = "0.1.0"
+edition = "2024"
+description = "Core capture, annotation, and rendering library for Reticle"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/novakr12/reticle"
+publish = false
+
+[dependencies]
+ab_glyph = "0.2"
+arboard = "3"
+dirs = "7"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = "0.12"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+tokio = { version = "1", features = ["rt"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
