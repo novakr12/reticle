@@ -24,6 +24,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.1" date="2026-12-21">
+      <description>
+        <p>Use native Wayland zwlr_layer_shell_v1 overlay surface for instant zero-animation capture.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-21">
       <description>
         <p>Initial release of Reticle with smart window/UI box snapping, vector annotations, local offline OCR, and pinned floating previews.</p>

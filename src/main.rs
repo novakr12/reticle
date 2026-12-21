@@ -123,7 +123,7 @@ fn print_help() {
     );
 }
 
-fn main() -> iced::Result {
+fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let opts = match parse_args(&raw_args) {
         Ok(o) => o,
@@ -135,11 +135,11 @@ fn main() -> iced::Result {
 
     if opts.help {
         print_help();
-        return Ok(());
+        return;
     }
     if opts.version {
         println!("reticle {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return;
     }
 
     if let Some(pin_path) = &opts.pin_file {
@@ -153,7 +153,11 @@ fn main() -> iced::Result {
         if opts.cleanup_pin {
             let _ = std::fs::remove_file(pin_path);
         }
-        return pin::run(Arc::new(frame));
+        if let Err(err) = pin::run(Arc::new(frame)) {
+            eprintln!("pin window error: {err}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     if opts.delay_ms > 0 {
@@ -202,7 +206,7 @@ fn main() -> iced::Result {
             eprintln!("clipboard copy failed: {err}");
             std::process::exit(1);
         }
-        return Ok(());
+        return;
     }
 
     let fullscreen = opts.input_file.is_none();
@@ -215,13 +219,26 @@ fn main() -> iced::Result {
         save_path: opts.save_path,
     });
 
-    iced::application(App::boot, App::update, App::view)
+    #[cfg(target_os = "linux")]
+    if fullscreen && capture::supports_layer_shell() {
+        if let Err(err) = app::run_layer_shell() {
+            eprintln!("layer-shell overlay error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Err(err) = iced::application(App::boot, App::update, App::view)
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
         .window(app::window_settings(fullscreen, w, h))
         .antialiasing(true)
         .run()
+    {
+        eprintln!("reticle error: {err}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]

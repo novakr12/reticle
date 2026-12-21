@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "reticle"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Fast, local-first screenshot and annotation tool for Wayland and Windows"
 license = "AGPL-3.0-or-later"
@@ -25,3 +25,10 @@ iced = { version = "0.14", default-features = false, features = [
 ] }
 resvg = { version = "0.48", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced_layershell = { version = "0.19", default-features = false }
+# Work around winit-core 0.31.0-beta.5 marking NativeKeyCode #[non_exhaustive]
+# before iced_exdevtools 0.19.1 added a wildcard arm.
+winit-common = "=0.31.0-beta.2"
+winit-core = "=0.31.0-beta.2"

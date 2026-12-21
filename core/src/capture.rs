@@ -13,6 +13,18 @@ pub fn load_image_file(path: &Path) -> io::Result<RgbaFrame> {
     })
 }
 
+/// Returns `true` when running on a Wayland compositor that advertises `zwlr_layer_shell_v1`.
+pub fn supports_layer_shell() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::supports_layer_shell()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Capture the current desktop into an `RgbaFrame`.
 pub fn capture_screen() -> io::Result<RgbaFrame> {
     #[cfg(target_os = "linux")]
@@ -54,6 +66,42 @@ mod linux {
         zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
         zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
     };
+
+    pub fn supports_layer_shell() -> bool {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return false;
+        }
+        let Ok(conn) = Connection::connect_to_env() else {
+            return false;
+        };
+        let mut queue = conn.new_event_queue::<LayerProbe>();
+        let qh = queue.handle();
+        let display = conn.display();
+        let _registry = display.get_registry(&qh, ());
+        let mut probe = LayerProbe { found: false };
+        queue.roundtrip(&mut probe).is_ok() && probe.found
+    }
+
+    struct LayerProbe {
+        found: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for LayerProbe {
+        fn event(
+            state: &mut Self,
+            _registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global { interface, .. } = event
+                && interface == "zwlr_layer_shell_v1"
+            {
+                state.found = true;
+            }
+        }
+    }
 
     pub fn capture_linux() -> io::Result<RgbaFrame> {
         let mut errors = Vec::new();

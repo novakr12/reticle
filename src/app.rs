@@ -1327,6 +1327,39 @@ fn v_divider<'a>() -> Element<'a, Message> {
         .into()
 }
 
+#[cfg(target_os = "linux")]
+impl TryInto<iced_layershell::actions::LayerShellCustomActionWithId> for Message {
+    type Error = Self;
+
+    fn try_into(
+        self,
+    ) -> Result<iced_layershell::actions::LayerShellCustomActionWithId, Self::Error> {
+        Err(self)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_layer_shell() -> iced_layershell::Result {
+    use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer};
+    use iced_layershell::settings::{LayerShellSettings, StartMode};
+
+    iced_layershell::application(App::boot, "reticle-overlay", App::update, App::view)
+        .theme(App::theme)
+        .subscription(App::subscription)
+        .layer_settings(LayerShellSettings {
+            anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+            layer: Layer::Overlay,
+            exclusive_zone: -1,
+            size: None,
+            margin: (0, 0, 0, 0),
+            keyboard_interactivity: KeyboardInteractivity::Exclusive,
+            start_mode: StartMode::Active,
+            events_transparent: false,
+        })
+        .antialiasing(true)
+        .run()
+}
+
 pub fn window_settings(fullscreen: bool, width: u32, height: u32) -> window::Settings {
     let w = (width as f32).clamp(640.0, 1440.0);
     let h = (height as f32).clamp(420.0, 900.0);

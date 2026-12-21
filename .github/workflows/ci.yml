@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f || true
           sudo apt-get update
-          sudo apt-get install -y build-essential python3 dpkg-dev
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev python3 dpkg-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

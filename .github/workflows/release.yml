@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Reticle release version (e.g. 0.1.0)"
+        description: "Reticle release version (e.g. 0.1.1)"
         type: string
-        default: "0.1.0"
+        default: "0.1.1"
         required: true
       publish:
         description: "Create GitHub release"
@@ -71,7 +71,7 @@ jobs:
         run: |
           sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f || true
           sudo apt-get update
-          sudo apt-get install -y build-essential python3 dpkg-dev
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev python3 dpkg-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
