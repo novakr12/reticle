@@ -4,9 +4,12 @@ use iced::font::{self, Font};
 use iced::keyboard::{self, Key, key::Named};
 use iced::time::{self, Duration};
 use iced::widget::{
-    Id, button, canvas, column, container, image, operation, row, space, stack, text, text_input,
+    Id, button, canvas, column, container, image, operation, responsive, row, space, stack, text,
+    text_input,
 };
-use iced::{Alignment, ContentFit, Element, Fill, Padding, Subscription, Task, Theme, window};
+use iced::{
+    Alignment, Color, ContentFit, Element, Fill, Padding, Subscription, Task, Theme, window,
+};
 use reticle_core::annotations::{AnnotationKind, Document, ToolKind};
 use reticle_core::config::Config;
 use reticle_core::detect::SnapMap;
@@ -71,10 +74,50 @@ fn rects_close(a: Rect, b: Rect, eps: f32) -> bool {
         && (a.h - b.h).abs() <= eps
 }
 
+const TILE_SIZE: u32 = 512;
+
+struct DisplayTile {
+    w: u32,
+    h: u32,
+    handle: image::Handle,
+}
+
+fn slice_frame_into_tiles(frame: &RgbaFrame) -> Vec<Vec<DisplayTile>> {
+    let fw = frame.width;
+    let fh = frame.height;
+    let stride = (fw as usize) * 4;
+    let mut rows = Vec::new();
+    let mut y = 0u32;
+    while y < fh {
+        let th = TILE_SIZE.min(fh - y);
+        let mut cols = Vec::new();
+        let mut x = 0u32;
+        while x < fw {
+            let tw = TILE_SIZE.min(fw - x);
+            let row_bytes = (tw as usize) * 4;
+            let mut pixels = Vec::with_capacity(row_bytes * th as usize);
+            for r in 0..th as usize {
+                let start = ((y as usize) + r) * stride + (x as usize) * 4;
+                pixels.extend_from_slice(&frame.pixels[start..start + row_bytes]);
+            }
+            cols.push(DisplayTile {
+                w: tw,
+                h: th,
+                handle: image::Handle::from_rgba(tw, th, pixels),
+            });
+            x += tw;
+        }
+        rows.push(cols);
+        y += th;
+    }
+    rows
+}
+
 pub struct LaunchContext {
     pub frame: Arc<RgbaFrame>,
     pub initial_crop: Option<Rect>,
     pub save_path: Option<PathBuf>,
+    pub is_overlay: bool,
 }
 
 static LAUNCH_CTX: OnceLock<Mutex<Option<LaunchContext>>> = OnceLock::new();
@@ -145,7 +188,8 @@ pub enum Message {
 
 pub struct App {
     base_frame: Arc<RgbaFrame>,
-    display_handle: image::Handle,
+    display_tiles: Vec<Vec<DisplayTile>>,
+    is_overlay: bool,
     snap_map: Arc<SnapMap>,
     snap_enabled: bool,
     doc: Document,
@@ -191,8 +235,7 @@ impl App {
         let active_color = ColorRgba::from_hex(&config.default_color_hex).unwrap_or(ColorRgba::RED);
         let stroke_width = config.default_stroke.clamp(2.0, 12.0);
         let beautify = config.beautify_frame;
-        let display_handle =
-            image::Handle::from_rgba(ctx.frame.width, ctx.frame.height, ctx.frame.pixels.clone());
+        let display_tiles = slice_frame_into_tiles(&ctx.frame);
 
         let initial_tool = if ctx.initial_crop.is_some() {
             ToolKind::Arrow
@@ -205,7 +248,8 @@ impl App {
         let base_for_detect = Arc::clone(&ctx.frame);
         let app = Self {
             base_frame: ctx.frame,
-            display_handle,
+            display_tiles,
+            is_overlay: ctx.is_overlay,
             snap_map: Arc::new(SnapMap::default()),
             snap_enabled: true,
             doc: Document::new(ctx.initial_crop),
@@ -304,11 +348,7 @@ impl App {
 
     fn rebuild_display_handle(&mut self) {
         if !self.has_privacy_filters() {
-            self.display_handle = image::Handle::from_rgba(
-                self.base_frame.width,
-                self.base_frame.height,
-                self.base_frame.pixels.clone(),
-            );
+            self.display_tiles = slice_frame_into_tiles(&self.base_frame);
             return;
         }
         let mut baked = (*self.base_frame).clone();
@@ -328,7 +368,7 @@ impl App {
                 _ => {}
             }
         }
-        self.display_handle = image::Handle::from_rgba(baked.width, baked.height, baked.pixels);
+        self.display_tiles = slice_frame_into_tiles(&baked);
     }
 
     fn export_style(&self) -> ExportStyle {
@@ -812,15 +852,41 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let base_layer = container(
-            image(self.display_handle.clone())
+        let iw = self.base_frame.width.max(1) as f32;
+        let ih = self.base_frame.height.max(1) as f32;
+        let tiles_grid = responsive(move |bounds| {
+            let scale = (bounds.width / iw).min(bounds.height / ih).max(0.0001);
+            let mut col = column![].spacing(0);
+            for tile_row in &self.display_tiles {
+                let mut r = row![].spacing(0);
+                for tile in tile_row {
+                    r = r.push(
+                        image(tile.handle.clone())
+                            .width(tile.w as f32 * scale)
+                            .height(tile.h as f32 * scale)
+                            .content_fit(ContentFit::Fill),
+                    );
+                }
+                col = col.push(r);
+            }
+            container(col)
                 .width(Fill)
                 .height(Fill)
-                .content_fit(ContentFit::Contain),
-        )
-        .width(Fill)
-        .height(Fill)
-        .style(theme::dark_backdrop());
+                .center_x(Fill)
+                .center_y(Fill)
+                .into()
+        });
+        let base_layer = if self.is_overlay {
+            container(tiles_grid)
+                .width(Fill)
+                .height(Fill)
+                .style(theme::transparent_backdrop())
+        } else {
+            container(tiles_grid)
+                .width(Fill)
+                .height(Fill)
+                .style(theme::dark_backdrop())
+        };
 
         let canvas_layer = canvas(ReticleCanvas {
             base_frame: &self.base_frame,
@@ -1345,6 +1411,10 @@ pub fn run_layer_shell() -> iced_layershell::Result {
 
     iced_layershell::application(App::boot, "reticle-overlay", App::update, App::view)
         .theme(App::theme)
+        .style(|_app, _theme| iced::theme::Style {
+            background_color: Color::TRANSPARENT,
+            text_color: theme::TEXT,
+        })
         .subscription(App::subscription)
         .layer_settings(LayerShellSettings {
             anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
@@ -1415,5 +1485,28 @@ mod tests {
         let almost = Rect::new(19.9, 10.1, 200.2, 89.8);
         assert!(rects_close(almost, b, 0.35));
         assert_eq!(damp_rect(almost, b, 0.5, 0.35), b);
+    }
+
+    #[test]
+    fn slice_frame_into_tiles_covers_exact_dimensions_under_sync_cap() {
+        const MAX_SYNC_BYTES: usize = 2 * 1024 * 1024;
+        for (fw, fh) in [(2560, 1440), (100, 75), (513, 513)] {
+            let frame = RgbaFrame::new_filled(fw, fh, ColorRgba::BLUE);
+            let rows = slice_frame_into_tiles(&frame);
+            let mut total_h = 0u32;
+            for r in &rows {
+                let mut row_w = 0u32;
+                let row_h = r[0].h;
+                for tile in r {
+                    assert_eq!(tile.h, row_h);
+                    let bytes = (tile.w as usize) * (tile.h as usize) * 4;
+                    assert!(bytes < MAX_SYNC_BYTES, "tile {bytes} bytes exceeds 2MB cap");
+                    row_w += tile.w;
+                }
+                assert_eq!(row_w, fw);
+                total_h += row_h;
+            }
+            assert_eq!(total_h, fh);
+        }
     }
 }

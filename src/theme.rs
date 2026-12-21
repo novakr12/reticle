@@ -321,3 +321,7 @@ pub fn dark_backdrop() -> impl Fn(&Theme) -> container::Style {
         ..Default::default()
     }
 }
+
+pub fn transparent_backdrop() -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style::default()
+}

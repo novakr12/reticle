@@ -217,6 +217,7 @@ fn main() {
         frame: Arc::new(frame),
         initial_crop,
         save_path: opts.save_path,
+        is_overlay: fullscreen,
     });
 
     #[cfg(target_os = "linux")]
