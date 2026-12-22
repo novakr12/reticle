@@ -165,6 +165,33 @@ fn blit_patch(dst: &mut RgbaFrame, patch: &RgbaFrame, dst_x: u32, dst_y: u32) {
     }
 }
 
+pub fn hide_pixels(frame: &mut RgbaFrame, annotations: &[Annotation], ox: f32, oy: f32) {
+    for ann in annotations {
+        if let AnnotationKind::Censor { rect } = &ann.kind
+            && let Some((x, y, w, h)) = rect
+                .translate(-ox, -oy)
+                .to_pixel_bounds(frame.width, frame.height)
+        {
+            let bar = RgbaFrame::new_filled(w, h, ColorRgba::rgb(0, 0, 0));
+            blit_patch(frame, &bar, x, y);
+        }
+    }
+    for ann in annotations {
+        let patch = match &ann.kind {
+            AnnotationKind::Pixelate { rect, block_size } => {
+                pixelate_region(frame, rect.translate(-ox, -oy), *block_size)
+            }
+            AnnotationKind::Blur { rect, radius } => {
+                blur_region(frame, rect.translate(-ox, -oy), *radius)
+            }
+            _ => None,
+        };
+        if let Some((actual, patch)) = patch {
+            blit_patch(frame, &patch, actual.x as u32, actual.y as u32);
+        }
+    }
+}
+
 /// Composite the cropped base image, annotations, and optional beautified frame.
 pub fn render_export(
     base: &RgbaFrame,
@@ -184,24 +211,8 @@ pub fn render_export(
         crop_h as f32,
     ));
 
-    // Step 1: Apply destructive privacy filters (pixelate/blur) in crop space first.
-    for ann in annotations {
-        match &ann.kind {
-            AnnotationKind::Pixelate { rect, block_size } => {
-                let local = rect.translate(-(crop_x as f32), -(crop_y as f32));
-                if let Some((actual, patch)) = pixelate_region(&cropped, local, *block_size) {
-                    blit_patch(&mut cropped, &patch, actual.x as u32, actual.y as u32);
-                }
-            }
-            AnnotationKind::Blur { rect, radius } => {
-                let local = rect.translate(-(crop_x as f32), -(crop_y as f32));
-                if let Some((actual, patch)) = blur_region(&cropped, local, *radius) {
-                    blit_patch(&mut cropped, &patch, actual.x as u32, actual.y as u32);
-                }
-            }
-            _ => {}
-        }
-    }
+    // Step 1: Apply destructive privacy filters in crop space first.
+    hide_pixels(&mut cropped, annotations, crop_x as f32, crop_y as f32);
 
     // Step 2: Paint vector annotations with tiny-skia.
     let mut pixmap = rgba_to_pixmap(&cropped);
@@ -468,7 +479,9 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &Annotation, ox: f32, oy: f32) {
                 ColorRgba::WHITE,
             );
         }
-        AnnotationKind::Pixelate { .. } | AnnotationKind::Blur { .. } => {}
+        AnnotationKind::Pixelate { .. }
+        | AnnotationKind::Blur { .. }
+        | AnnotationKind::Censor { .. } => {}
     }
 }
 
@@ -717,6 +730,47 @@ mod tests {
         let edge_right = blurred.pixel_at(4, 4).expect("right");
         assert!(edge_left[0] > edge_right[0]);
         assert!(edge_right[0] > 20, "edge should bleed right");
+    }
+
+    #[test]
+    fn censored_pixels_never_reach_the_export() {
+        let secret = |red: u8| {
+            let mut base = RgbaFrame::new_filled(60, 40, ColorRgba::rgb(20, 24, 32));
+            for y in 10..20 {
+                for x in 10..30 {
+                    let idx = (y * 60 + x) * 4;
+                    base.pixels[idx] = red;
+                }
+            }
+            let ann = |id, kind| Annotation {
+                id,
+                color: ColorRgba::RED,
+                stroke: 4.0,
+                kind,
+            };
+            let anns = [
+                ann(
+                    1,
+                    AnnotationKind::Blur {
+                        rect: Rect::new(5.0, 5.0, 40.0, 30.0),
+                        radius: 6,
+                    },
+                ),
+                ann(
+                    2,
+                    AnnotationKind::Censor {
+                        rect: Rect::new(10.4, 10.4, 19.2, 9.2),
+                    },
+                ),
+            ];
+            let crop = Rect::new(4.0, 4.0, 50.0, 34.0);
+            let only_bar = render_export(&base, crop, &anns[1..], ExportStyle::default());
+            assert_eq!(only_bar.pixel_at(6, 6), Some([0, 0, 0, 255]));
+            assert_eq!(only_bar.pixel_at(25, 15), Some([0, 0, 0, 255]));
+            assert_eq!(only_bar.pixel_at(26, 15), Some([20, 24, 32, 255]));
+            render_export(&base, crop, &anns, ExportStyle::default()).pixels
+        };
+        assert_eq!(secret(255), secret(0));
     }
 
     #[test]

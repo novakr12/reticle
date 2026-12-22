@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-const TOOL_SLOT_WIDTHS: [f32; 9] = [56.0, 54.0, 46.0, 70.0, 64.0, 44.0, 46.0, 42.0, 44.0];
+const TOOL_SLOT_WIDTHS: [f32; 10] = [48.0, 48.0, 40.0, 64.0, 58.0, 40.0, 42.0, 38.0, 40.0, 52.0];
 const TOOL_SPACING: f32 = 2.0;
 const SLOT_HEIGHT: f32 = 26.0;
 const STROKE_SLOT_WIDTH: f32 = 26.0;
@@ -218,20 +218,6 @@ pub struct App {
     last_frame: Option<Instant>,
 }
 
-fn blit_patch(dst: &mut RgbaFrame, patch: &RgbaFrame, dst_x: u32, dst_y: u32) {
-    let copy_w = patch.width.min(dst.width.saturating_sub(dst_x));
-    let copy_h = patch.height.min(dst.height.saturating_sub(dst_y));
-    let src_stride = (patch.width as usize) * 4;
-    let dst_stride = (dst.width as usize) * 4;
-    let row_bytes = (copy_w as usize) * 4;
-    for row in 0..copy_h as usize {
-        let src_start = row * src_stride;
-        let dst_start = ((dst_y as usize) + row) * dst_stride + (dst_x as usize) * 4;
-        dst.pixels[dst_start..dst_start + row_bytes]
-            .copy_from_slice(&patch.pixels[src_start..src_start + row_bytes]);
-    }
-}
-
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
         let ctx = take_launch_context();
@@ -343,12 +329,7 @@ impl App {
     }
 
     fn has_privacy_filters(&self) -> bool {
-        self.doc.annotations.iter().any(|a| {
-            matches!(
-                a.kind,
-                AnnotationKind::Pixelate { .. } | AnnotationKind::Blur { .. }
-            )
-        })
+        self.doc.annotations.iter().any(|a| a.kind.hides_pixels())
     }
 
     fn rebuild_display_handle(&mut self) {
@@ -357,22 +338,7 @@ impl App {
             return;
         }
         let mut baked = (*self.base_frame).clone();
-        for ann in &self.doc.annotations {
-            match ann.kind {
-                AnnotationKind::Pixelate { rect, block_size } => {
-                    if let Some((actual, patch)) = render::pixelate_region(&baked, rect, block_size)
-                    {
-                        blit_patch(&mut baked, &patch, actual.x as u32, actual.y as u32);
-                    }
-                }
-                AnnotationKind::Blur { rect, radius } => {
-                    if let Some((actual, patch)) = render::blur_region(&baked, rect, radius) {
-                        blit_patch(&mut baked, &patch, actual.x as u32, actual.y as u32);
-                    }
-                }
-                _ => {}
-            }
-        }
+        render::hide_pixels(&mut baked, &self.doc.annotations, 0.0, 0.0);
         self.display_tiles = slice_frame_into_tiles(&baked);
     }
 
@@ -472,6 +438,7 @@ impl App {
                 "7" | "n" => self.update(Message::SelectTool(ToolKind::Callout)),
                 "8" | "f" => self.update(Message::SelectTool(ToolKind::Freehand)),
                 "9" | "t" => self.update(Message::SelectTool(ToolKind::Text)),
+                "0" | "c" => self.update(Message::SelectTool(ToolKind::Censor)),
                 "g" => self.update(Message::ToggleBeautify),
                 "o" => self.update(Message::OcrRegion),
                 "s" => self.update(Message::ToggleSnap),
@@ -550,10 +517,7 @@ impl App {
                 Task::none()
             }
             Message::AddAnnotation(kind) => {
-                let is_privacy = matches!(
-                    kind,
-                    AnnotationKind::Pixelate { .. } | AnnotationKind::Blur { .. }
-                );
+                let is_privacy = kind.hides_pixels();
                 self.doc
                     .push_annotation(self.active_color, self.stroke_width, kind);
                 if is_privacy {
@@ -563,13 +527,11 @@ impl App {
                 Task::none()
             }
             Message::TranslateAnnotation { id, dx, dy } => {
-                let is_privacy = self.doc.annotations.iter().any(|a| {
-                    a.id == id
-                        && matches!(
-                            a.kind,
-                            AnnotationKind::Pixelate { .. } | AnnotationKind::Blur { .. }
-                        )
-                });
+                let is_privacy = self
+                    .doc
+                    .annotations
+                    .iter()
+                    .any(|a| a.id == id && a.kind.hides_pixels());
                 self.doc.snapshot();
                 self.doc.translate(id, dx, dy);
                 if is_privacy {
@@ -583,13 +545,11 @@ impl App {
             }
             Message::DeleteSelected => {
                 if let Some(id) = self.selected_annotation.take() {
-                    let is_privacy = self.doc.annotations.iter().any(|a| {
-                        a.id == id
-                            && matches!(
-                                a.kind,
-                                AnnotationKind::Pixelate { .. } | AnnotationKind::Blur { .. }
-                            )
-                    });
+                    let is_privacy = self
+                        .doc
+                        .annotations
+                        .iter()
+                        .any(|a| a.id == id && a.kind.hides_pixels());
                     self.doc.remove(id);
                     if is_privacy {
                         self.rebuild_display_handle();

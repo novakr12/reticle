@@ -12,10 +12,11 @@ pub enum ToolKind {
     Callout,
     Freehand,
     Text,
+    Censor,
 }
 
 impl ToolKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Select,
         Self::Arrow,
         Self::Rect,
@@ -25,6 +26,7 @@ impl ToolKind {
         Self::Callout,
         Self::Freehand,
         Self::Text,
+        Self::Censor,
     ];
 
     pub fn label(self) -> &'static str {
@@ -38,6 +40,7 @@ impl ToolKind {
             Self::Callout => "Step",
             Self::Freehand => "Pen",
             Self::Text => "Text",
+            Self::Censor => "Censor",
         }
     }
 
@@ -52,6 +55,7 @@ impl ToolKind {
             Self::Callout => "N",
             Self::Freehand => "F",
             Self::Text => "T",
+            Self::Censor => "C",
         }
     }
 }
@@ -89,6 +93,18 @@ pub enum AnnotationKind {
         content: String,
         font_size: f32,
     },
+    Censor {
+        rect: Rect,
+    },
+}
+
+impl AnnotationKind {
+    pub fn hides_pixels(&self) -> bool {
+        matches!(
+            self,
+            Self::Pixelate { .. } | Self::Blur { .. } | Self::Censor { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,9 +126,9 @@ impl Annotation {
             AnnotationKind::Highlight { start, end } => {
                 Rect::from_points(*start, *end).expand((self.stroke * 2.5).max(10.0))
             }
-            AnnotationKind::Pixelate { rect, .. } | AnnotationKind::Blur { rect, .. } => {
-                rect.normalized()
-            }
+            AnnotationKind::Pixelate { rect, .. }
+            | AnnotationKind::Blur { rect, .. }
+            | AnnotationKind::Censor { rect } => rect.normalized(),
             AnnotationKind::Callout { center, .. } => {
                 let r = (self.stroke * 2.4 + 10.0).max(15.0);
                 Rect::new(center.x - r, center.y - r, r * 2.0, r * 2.0)
@@ -163,9 +179,9 @@ impl Annotation {
                 );
                 outer.contains(p) && !inner.contains(p)
             }
-            AnnotationKind::Pixelate { rect, .. } | AnnotationKind::Blur { rect, .. } => {
-                rect.normalized().expand(2.0).contains(p)
-            }
+            AnnotationKind::Pixelate { rect, .. }
+            | AnnotationKind::Blur { rect, .. }
+            | AnnotationKind::Censor { rect } => rect.normalized().expand(2.0).contains(p),
             AnnotationKind::Callout { center, .. } => {
                 let r = (self.stroke * 2.4 + 10.0).max(15.0) + 4.0;
                 p.distance_to(*center) <= r
@@ -192,7 +208,8 @@ impl Annotation {
             }
             AnnotationKind::Rect { rect }
             | AnnotationKind::Pixelate { rect, .. }
-            | AnnotationKind::Blur { rect, .. } => {
+            | AnnotationKind::Blur { rect, .. }
+            | AnnotationKind::Censor { rect } => {
                 *rect = rect.translate(dx, dy);
             }
             AnnotationKind::Callout { center, .. } => {
