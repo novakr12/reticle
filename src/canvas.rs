@@ -601,7 +601,8 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                     | ToolKind::Rect
                     | ToolKind::Highlight
                     | ToolKind::Pixelate
-                    | ToolKind::Blur => {
+                    | ToolKind::Blur
+                    | ToolKind::Censor => {
                         state.drag = Some(DragState::DrawingShape {
                             start: img_pt,
                             current: img_pt,
@@ -685,6 +686,10 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                                 rect: Rect::from_points(start, current)
                                     .clamp_to(self.base_frame.width, self.base_frame.height),
                                 radius: (self.stroke_width * 2.2).round().max(6.0) as u32,
+                            },
+                            ToolKind::Censor => AnnotationKind::Censor {
+                                rect: Rect::from_points(start, current)
+                                    .clamp_to(self.base_frame.width, self.base_frame.height),
                             },
                             _ => return Some(canvas::Action::request_redraw().and_capture()),
                         };
@@ -1202,7 +1207,9 @@ fn draw_canvas_annotation(
     let color = theme::to_iced_color(ann.color);
     let stroke_w = (ann.stroke * tf.scale).max(1.0);
     match &ann.kind {
-        AnnotationKind::Pixelate { rect, .. } | AnnotationKind::Blur { rect, .. } => {
+        AnnotationKind::Pixelate { rect, .. }
+        | AnnotationKind::Blur { rect, .. }
+        | AnnotationKind::Censor { rect } => {
             // Actual pixels are baked into the underlying `display_handle`.
             // Show a subtle dashed/tinted outline when selected or while moving.
             if selected || dx.abs() > 0.5 || dy.abs() > 0.5 {
@@ -1333,12 +1340,7 @@ fn draw_canvas_annotation(
         }
     }
 
-    if selected
-        && !matches!(
-            ann.kind,
-            AnnotationKind::Pixelate { .. } | AnnotationKind::Blur { .. }
-        )
-    {
+    if selected && !ann.kind.hides_pixels() {
         let sb = tf.to_screen_rect(ann.bounds().translate(dx, dy));
         frame.stroke_rectangle(
             IcedPoint::new(sb.x, sb.y),
@@ -1399,12 +1401,17 @@ fn draw_active_preview(
                         .with_line_cap(canvas::LineCap::Round),
                 );
             }
-            ToolKind::Pixelate | ToolKind::Blur => {
+            ToolKind::Pixelate | ToolKind::Blur | ToolKind::Censor => {
                 let sr = tf.to_screen_rect(Rect::from_points(*start, *current));
+                let fill = if tool == ToolKind::Censor {
+                    Color::BLACK
+                } else {
+                    Color::from_rgba8(255, 255, 255, 0.16)
+                };
                 frame.fill_rectangle(
                     IcedPoint::new(sr.x, sr.y),
                     Size::new(sr.width, sr.height),
-                    Color::from_rgba8(255, 255, 255, 0.16),
+                    fill,
                 );
                 frame.stroke_rectangle(
                     IcedPoint::new(sr.x, sr.y),

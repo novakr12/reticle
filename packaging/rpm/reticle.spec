@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -80,6 +80,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.4-1
+- Add a Censor tool that covers parts of a screenshot with solid black bars (0.1.4)
+
 * Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.3-1
 - Record the screen as MP4 or GIF with selectable quality and frame rate, and run a command after saving
 
