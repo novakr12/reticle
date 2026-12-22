@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -74,6 +74,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.2-1
+- Fix captures and window snapping on scaled, rotated, and multi-monitor layouts, and make portal screenshots reliable
+
 * Mon Dec 21 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.1-1
 - Use native Wayland zwlr_layer_shell_v1 overlay surface for instant zero-animation capture
 

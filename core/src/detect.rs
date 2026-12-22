@@ -734,8 +734,46 @@ fn truncate_label(raw: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+struct FrameMap {
+    x: f64,
+    y: f64,
+    scale_x: f64,
+    scale_y: f64,
+    frame_w: u32,
+    frame_h: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl FrameMap {
+    fn new(desktop: Option<Rect>, frame_w: u32, frame_h: u32) -> Self {
+        let d = desktop.unwrap_or(Rect::new(0.0, 0.0, frame_w as f32, frame_h as f32));
+        Self {
+            x: d.x.into(),
+            y: d.y.into(),
+            scale_x: f64::from(frame_w) / f64::from(d.w),
+            scale_y: f64::from(frame_h) / f64::from(d.h),
+            frame_w,
+            frame_h,
+        }
+    }
+
+    fn clip(&self, x: f64, y: f64, w: f64, h: f64) -> Option<Rect> {
+        clip_rect_to_frame(
+            ((x - self.x) * self.scale_x) as f32,
+            ((y - self.y) * self.scale_y) as f32,
+            (w * self.scale_x) as f32,
+            (h * self.scale_y) as f32,
+            self.frame_w,
+            self.frame_h,
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
     use std::process::Command;
+
+    let map = FrameMap::new(crate::capture::logical_desktop_bounds(), frame_w, frame_h);
 
     if std::env::var_os("UMBRIEL_SOCKET").is_some()
         && let Ok(out) = Command::new("umbriel").args(["windows", "--json"]).output()
@@ -765,14 +803,7 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
             ) else {
                 continue;
             };
-            if let Some(rect) = clip_rect_to_frame(
-                x as f32,
-                y as f32,
-                width as f32,
-                height as f32,
-                frame_w,
-                frame_h,
-            ) {
+            if let Some(rect) = map.clip(x, y, width, height) {
                 let label = w
                     .get("title")
                     .and_then(|v| v.as_str())
@@ -822,14 +853,7 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
             ) else {
                 continue;
             };
-            if let Some(rect) = clip_rect_to_frame(
-                x as f32,
-                y as f32,
-                width as f32,
-                height as f32,
-                frame_w,
-                frame_h,
-            ) {
+            if let Some(rect) = map.clip(x, y, width, height) {
                 let label = w
                     .get("title")
                     .and_then(|v| v.as_str())
@@ -855,7 +879,7 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
         && let Ok(root) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
     {
         let mut boxes = Vec::new();
-        collect_sway_nodes(&root, frame_w, frame_h, &mut boxes);
+        collect_sway_nodes(&root, &map, &mut boxes);
         return boxes;
     }
 
@@ -863,12 +887,7 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
 }
 
 #[cfg(target_os = "linux")]
-fn collect_sway_nodes(
-    node: &serde_json::Value,
-    frame_w: u32,
-    frame_h: u32,
-    out: &mut Vec<DetectedBox>,
-) {
+fn collect_sway_nodes(node: &serde_json::Value, map: &FrameMap, out: &mut Vec<DetectedBox>) {
     let is_visible = node
         .get("visible")
         .and_then(|v| v.as_bool())
@@ -894,8 +913,7 @@ fn collect_sway_nodes(
             r.get("width").and_then(|v| v.as_f64()),
             r.get("height").and_then(|v| v.as_f64()),
         )
-        && let Some(rect) =
-            clip_rect_to_frame(x as f32, y as f32, w as f32, h as f32, frame_w, frame_h)
+        && let Some(rect) = map.clip(x, y, w, h)
     {
         let label = node
             .get("name")
@@ -916,7 +934,7 @@ fn collect_sway_nodes(
     for key in ["nodes", "floating_nodes"] {
         if let Some(children) = node.get(key).and_then(|v| v.as_array()) {
             for child in children {
-                collect_sway_nodes(child, frame_w, frame_h, out);
+                collect_sway_nodes(child, map, out);
             }
         }
     }
@@ -926,7 +944,8 @@ fn collect_sway_nodes(
 fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
     use ::windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use ::windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, IsIconic, IsWindowVisible,
+        EnumWindows, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
     };
     use ::windows::core::BOOL;
 
@@ -946,9 +965,9 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
                 let ctx = &mut *(lparam.0 as *mut Ctx);
                 let w = (r.right - r.left) as f32;
                 let h = (r.bottom - r.top) as f32;
-                if let Some(rect) =
-                    clip_rect_to_frame(r.left as f32, r.top as f32, w, h, ctx.frame_w, ctx.frame_h)
-                {
+                let x = (r.left - GetSystemMetrics(SM_XVIRTUALSCREEN)) as f32;
+                let y = (r.top - GetSystemMetrics(SM_YVIRTUALSCREEN)) as f32;
+                if let Some(rect) = clip_rect_to_frame(x, y, w, h, ctx.frame_w, ctx.frame_h) {
                     ctx.out.push(DetectedBox {
                         rect,
                         label: None,
@@ -1290,5 +1309,20 @@ mod tests {
         assert_eq!(map.snap_x(115.0, 8.0), None);
         assert_eq!(map.snap_y(46.0, 6.0), Some(50.0));
         assert_eq!(map.snap_y(180.0, 6.0), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn maps_logical_windows_to_scaled_frame_pixels() {
+        let map = FrameMap::new(Some(Rect::new(-100.0, 0.0, 500.0, 200.0)), 1000, 400);
+        assert_eq!(
+            map.clip(0.0, 50.0, 100.0, 100.0),
+            Some(Rect::new(200.0, 100.0, 200.0, 200.0))
+        );
+        let same = FrameMap::new(None, 1000, 400);
+        assert_eq!(
+            same.clip(10.0, 20.0, 100.0, 100.0),
+            Some(Rect::new(10.0, 20.0, 100.0, 100.0))
+        );
     }
 }

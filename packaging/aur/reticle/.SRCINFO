@@ -1,6 +1,6 @@
 pkgbase = reticle
 	pkgdesc = Fast screenshot, annotation, OCR, and pinned preview tool
-	pkgver = 0.1.1
+	pkgver = 0.1.2
 	pkgrel = 1
 	url = https://github.com/novakr12/reticle
 	arch = x86_64
@@ -16,7 +16,7 @@ pkgbase = reticle
 	optdepends = tesseract: offline OCR text extraction
 	optdepends = tesseract-data-eng: English language data for OCR
 	options = !lto
-	source = reticle-0.1.1.tar.gz::https://github.com/novakr12/reticle/archive/refs/tags/v0.1.1.tar.gz
+	source = reticle-0.1.2.tar.gz::https://github.com/novakr12/reticle/archive/refs/tags/v0.1.2.tar.gz
 	sha256sums = SKIP
 
 pkgname = reticle

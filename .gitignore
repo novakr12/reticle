@@ -5,3 +5,4 @@
 *.jpeg
 *.webp
 .DS_Store
+__pycache__/

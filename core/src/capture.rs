@@ -45,6 +45,9 @@ pub fn capture_screen() -> io::Result<RgbaFrame> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux::logical_desktop_bounds;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use std::os::fd::AsFd;
@@ -137,9 +140,7 @@ mod linux {
         logical_y: i32,
         logical_w: i32,
         logical_h: i32,
-        pixel_w: u32,
-        pixel_h: u32,
-        scale: i32,
+        rotated: bool,
     }
 
     #[derive(Default)]
@@ -195,9 +196,7 @@ mod linux {
                             logical_y: 0,
                             logical_w: 0,
                             logical_h: 0,
-                            pixel_w: 0,
-                            pixel_h: 0,
-                            scale: 1,
+                            rotated: false,
                         });
                     }
                     _ => {}
@@ -274,30 +273,15 @@ mod linux {
             let Some(out) = state.outputs.get_mut(*idx) else {
                 return;
             };
-            match event {
-                wl_output::Event::Geometry { x, y, .. } => {
-                    if out.logical_w == 0 {
-                        out.logical_x = x;
-                        out.logical_y = y;
-                    }
+            if let wl_output::Event::Geometry {
+                x, y, transform, ..
+            } = event
+            {
+                out.rotated = transform != WEnum::Value(wl_output::Transform::Normal);
+                if out.logical_w == 0 {
+                    out.logical_x = x;
+                    out.logical_y = y;
                 }
-                wl_output::Event::Mode {
-                    flags,
-                    width,
-                    height,
-                    ..
-                } => {
-                    if let WEnum::Value(f) = flags
-                        && f.contains(wl_output::Mode::Current)
-                    {
-                        out.pixel_w = width.max(0) as u32;
-                        out.pixel_h = height.max(0) as u32;
-                    }
-                }
-                wl_output::Event::Scale { factor } => {
-                    out.scale = factor.max(1);
-                }
-                _ => {}
             }
         }
     }
@@ -443,9 +427,8 @@ mod linux {
         })
     }
 
-    fn capture_wlr_screencopy() -> io::Result<RgbaFrame> {
+    fn connect_outputs() -> io::Result<(wayland_client::EventQueue<WlrState>, WlrState)> {
         let conn = Connection::connect_to_env().map_err(io::Error::other)?;
-        let display = conn.display();
         let mut queue = conn.new_event_queue::<WlrState>();
         let qh = queue.handle();
 
@@ -457,7 +440,7 @@ mod linux {
             current: FrameCapture::default(),
         };
 
-        let _registry = display.get_registry(&qh, ());
+        let _registry = conn.display().get_registry(&qh, ());
         queue.roundtrip(&mut state).map_err(io::Error::other)?;
 
         if let Some(mgr) = &state.xdg_output_mgr {
@@ -466,6 +449,30 @@ mod linux {
             }
         }
         queue.roundtrip(&mut state).map_err(io::Error::other)?;
+        Ok((queue, state))
+    }
+
+    pub fn logical_desktop_bounds() -> Option<crate::Rect> {
+        let (_queue, state) = connect_outputs().ok()?;
+        let outs = &state.outputs;
+        if outs.iter().any(|o| o.logical_w <= 0 || o.logical_h <= 0) {
+            return None;
+        }
+        let x = outs.iter().map(|o| o.logical_x).min()?;
+        let y = outs.iter().map(|o| o.logical_y).min()?;
+        let right = outs.iter().map(|o| o.logical_x + o.logical_w).max()?;
+        let bottom = outs.iter().map(|o| o.logical_y + o.logical_h).max()?;
+        Some(crate::Rect::new(
+            x as f32,
+            y as f32,
+            (right - x) as f32,
+            (bottom - y) as f32,
+        ))
+    }
+
+    fn capture_wlr_screencopy() -> io::Result<RgbaFrame> {
+        let (mut queue, mut state) = connect_outputs()?;
+        let qh = queue.handle();
 
         let shm = state
             .shm
@@ -484,12 +491,19 @@ mod linux {
             ));
         }
 
-        let mut captures: Vec<(i32, i32, RgbaFrame)> = Vec::with_capacity(state.outputs.len());
+        if state.outputs.len() > 1 && state.outputs.iter().any(|o| o.rotated) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "rotated output in a multi-monitor layout",
+            ));
+        }
+
+        let mut captures: Vec<OutputCapture> = Vec::with_capacity(state.outputs.len());
         let output_count = state.outputs.len();
         for idx in 0..output_count {
             let output = state.outputs[idx].output.clone();
-            let lx = state.outputs[idx].logical_x;
-            let ly = state.outputs[idx].logical_y;
+            let out = &state.outputs[idx];
+            let logical = (out.logical_x, out.logical_y, out.logical_w, out.logical_h);
             state.current = FrameCapture::default();
 
             let frame = manager.capture_output(0, &output, &qh, ());
@@ -576,41 +590,84 @@ mod linux {
             pool.destroy();
             frame.destroy();
 
-            captures.push((lx, ly, decoded?));
+            captures.push((logical, decoded?));
         }
 
         if captures.len() == 1 {
-            return Ok(captures.remove(0).2);
+            return Ok(captures.remove(0).1);
         }
+        Ok(stitch_outputs(captures))
+    }
 
-        // Stitch multiple outputs using logical offsets scaled by each output's density.
-        let min_x = captures.iter().map(|(x, _, _)| *x).min().unwrap_or(0);
-        let min_y = captures.iter().map(|(_, y, _)| *y).min().unwrap_or(0);
-        let total_w = captures
-            .iter()
-            .map(|(x, _, f)| (*x - min_x).max(0) as u32 + f.width)
-            .max()
-            .unwrap_or(1);
-        let total_h = captures
-            .iter()
-            .map(|(_, y, f)| (*y - min_y).max(0) as u32 + f.height)
-            .max()
-            .unwrap_or(1);
+    type OutputCapture = ((i32, i32, i32, i32), RgbaFrame);
 
-        let mut stitched = RgbaFrame::new_filled(total_w, total_h, crate::ColorRgba::BLACK);
-        let dst_stride = (total_w as usize) * 4;
-        for (x, y, f) in captures {
-            let ox = (x - min_x).max(0) as usize;
-            let oy = (y - min_y).max(0) as usize;
-            let src_stride = (f.width as usize) * 4;
-            for row in 0..f.height as usize {
-                let s0 = row * src_stride;
-                let d0 = (oy + row) * dst_stride + ox * 4;
-                stitched.pixels[d0..d0 + src_stride]
-                    .copy_from_slice(&f.pixels[s0..s0 + src_stride]);
+    /// Place outputs by logical position at the density of the sharpest one, upscaling the others
+    /// so monitors with different scales line up without overlapping.
+    fn stitch_outputs(captures: Vec<OutputCapture>) -> RgbaFrame {
+        let density = |lw: i32, f: &RgbaFrame| {
+            if lw > 0 {
+                f64::from(f.width) / f64::from(lw)
+            } else {
+                1.0
             }
+        };
+        let scale = captures
+            .iter()
+            .map(|((_, _, lw, _), f)| density(*lw, f))
+            .fold(1.0, f64::max);
+        let min_x = captures.iter().map(|((x, ..), _)| *x).min().unwrap_or(0);
+        let min_y = captures.iter().map(|((_, y, ..), _)| *y).min().unwrap_or(0);
+        let px = |logical: i32| (f64::from(logical) * scale).round() as i64;
+
+        let mut placed = Vec::with_capacity(captures.len());
+        for ((x, y, lw, lh), f) in captures {
+            let (w, h) = if lw > 0 && lh > 0 {
+                (px(lw) as u32, px(lh) as u32)
+            } else {
+                (f.width, f.height)
+            };
+            let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.pixels) else {
+                continue;
+            };
+            let img = if img.dimensions() == (w, h) {
+                img
+            } else {
+                image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
+            };
+            placed.push((px(x - min_x), px(y - min_y), img));
         }
-        Ok(stitched)
+
+        let extent = |end: fn(&(i64, i64, image::RgbaImage)) -> i64| {
+            placed.iter().map(end).max().unwrap_or(1).max(1) as u32
+        };
+        let width = extent(|(x, _, i)| x + i64::from(i.width()));
+        let height = extent(|(_, y, i)| y + i64::from(i.height()));
+        let mut canvas = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 255]));
+        for (x, y, img) in &placed {
+            image::imageops::replace(&mut canvas, img, *x, *y);
+        }
+        RgbaFrame {
+            width,
+            height,
+            pixels: canvas.into_raw(),
+        }
+    }
+
+    fn file_uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = uri.strip_prefix("file://")?.as_bytes();
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            let escape = (raw[i] == b'%')
+                .then(|| raw.get(i + 1..i + 3))
+                .flatten()
+                .and_then(|hex| std::str::from_utf8(hex).ok())
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            out.push(escape.unwrap_or(raw[i]));
+            i += if escape.is_some() { 3 } else { 1 };
+        }
+        Some(std::ffi::OsString::from_vec(out).into())
     }
 
     fn capture_grim() -> io::Result<RgbaFrame> {
@@ -658,24 +715,31 @@ mod linux {
 
             let mut opts: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
             opts.insert("interactive", zbus::zvariant::Value::from(false));
-            let handle: zbus::zvariant::OwnedObjectPath = proxy
-                .call("Screenshot", &("", opts))
-                .await
-                .map_err(io::Error::other)?;
-
+            let token = format!("reticle_{}", std::process::id());
+            opts.insert("handle_token", zbus::zvariant::Value::from(token.clone()));
+            let sender = conn
+                .unique_name()
+                .ok_or_else(|| io::Error::other("no D-Bus unique name"))?
+                .trim_start_matches(':')
+                .replace('.', "_");
+            let request = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
             let req_proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
                 .destination("org.freedesktop.portal.Desktop")
                 .map_err(io::Error::other)?
-                .path(handle.as_str())
+                .path(request)
                 .map_err(io::Error::other)?
                 .interface("org.freedesktop.portal.Request")
                 .map_err(io::Error::other)?
+                .cache_properties(zbus::proxy::CacheProperties::No)
                 .build()
                 .await
                 .map_err(io::Error::other)?;
-
             let mut stream = req_proxy
                 .receive_signal("Response")
+                .await
+                .map_err(io::Error::other)?;
+            let _handle: zbus::zvariant::OwnedObjectPath = proxy
+                .call("Screenshot", &("", opts))
                 .await
                 .map_err(io::Error::other)?;
             use zbus::export::futures_core::Stream;
@@ -691,13 +755,45 @@ mod linux {
                 .get("uri")
                 .ok_or_else(|| io::Error::other("portal response missing uri"))?;
             let uri = <&str>::try_from(uri_val).map_err(io::Error::other)?;
-            let path_str = uri
-                .strip_prefix("file://")
+            let path = file_uri_to_path(uri)
                 .ok_or_else(|| io::Error::other(format!("unexpected portal uri: {uri}")))?;
-            let frame = load_image_file(Path::new(path_str))?;
-            let _ = std::fs::remove_file(path_str);
+            let frame = load_image_file(&path)?;
+            let _ = std::fs::remove_file(&path);
             Ok(frame)
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::ColorRgba;
+
+        #[test]
+        fn stitches_mixed_scale_outputs_without_overlap() {
+            let (red, blue) = (ColorRgba::rgb(255, 0, 0), ColorRgba::rgb(0, 0, 255));
+            let out = stitch_outputs(vec![
+                ((0, 0, 100, 50), RgbaFrame::new_filled(200, 100, red)),
+                ((100, 0, 80, 50), RgbaFrame::new_filled(80, 50, blue)),
+            ]);
+            assert_eq!((out.width, out.height), (360, 100));
+            assert_eq!(out.pixel_at(199, 99), Some([255, 0, 0, 255]));
+            assert_eq!(out.pixel_at(200, 0), Some([0, 0, 255, 255]));
+            assert_eq!(out.pixel_at(359, 99), Some([0, 0, 255, 255]));
+        }
+
+        #[test]
+        fn decodes_portal_file_uris() {
+            let path = |u| file_uri_to_path(u).map(|p| p.to_string_lossy().into_owned());
+            assert_eq!(
+                path("file:///home/a/Screenshot%20From%202026.png").as_deref(),
+                Some("/home/a/Screenshot From 2026.png")
+            );
+            assert_eq!(
+                path("file:///tmp/100%.png").as_deref(),
+                Some("/tmp/100%.png")
+            );
+            assert_eq!(path("https://x/y.png"), None);
+        }
     }
 }
 
