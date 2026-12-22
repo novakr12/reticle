@@ -58,10 +58,13 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(raw) = fs::read(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_slice(&raw).unwrap_or_else(|_| {
+            let _ = fs::rename(path, path.with_extension("json.corrupt"));
+            Self::default()
+        })
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -109,6 +112,16 @@ mod tests {
         let loaded = Config::load_from(&path);
         let _ = fs::remove_file(&path);
         assert_eq!(loaded, cfg);
+
+        fs::write(&path, "{ damaged").expect("write damaged config");
+        assert_eq!(Config::load_from(&path), Config::default());
+        let backup = path.with_extension("json.corrupt");
+        assert_eq!(
+            fs::read_to_string(&backup).expect("read backup"),
+            "{ damaged"
+        );
+        assert!(!path.exists());
+        let _ = fs::remove_file(&backup);
 
         let partial: Config =
             serde_json::from_str(r#"{"beautify_frame":true}"#).expect("parse partial");
