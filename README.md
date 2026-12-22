@@ -9,6 +9,8 @@ Fast, lightweight, local-first screenshot, annotation, OCR, and pinned preview t
 - **Vector annotations**: non-destructive Arrow, Rectangle, Highlight, Pixelate, Blur, Numbered Callout, Freehand Pen, and Text tools with undo/redo, drag-to-move, `Shift`-constrain, and optional rounded frame/shadow styling.
 - **Offline OCR**: extract text straight to your clipboard locally via `libtesseract` or `tesseract` CLI (with dark-mode auto-inversion and upscaling).
 - **Pinned floating previews**: pop any crop out as a borderless, always-on-top preview window with drag, zoom, opacity controls, copy, save, and OCR.
+- **Screen recording (Linux)**: record a region or a whole monitor as MP4 or GIF through the desktop portal and PipeWire, with a small Stop bar outside the recorded area. No sound.
+- **Command after saving**: run your own command on every saved screenshot and recording, for example to upload it or send it to your phone.
 - **Smooth UI**: hardware-accelerated rendering with refresh-rate-independent sliding animations and zero idle CPU usage.
 
 ## Install
@@ -29,11 +31,28 @@ Bind hotkeys in your Wayland compositor:
 Print       -> reticle
 Shift+Print -> reticle --full --copy
 Ctrl+Print  -> reticle --full --save
+Super+Print -> reticle --record
 ```
 
 For floating window rules, match app ID `io.github.novakr12.ReticlePin` for pinned previews.
 
-Run `reticle --help` for all CLI flags (`--region`, `--full`, `--copy`, `--save [PATH]`, `--file <PATH>`, `--pin <PATH>`, `--delay <MS>`).
+Run `reticle --help` for all CLI flags (`--region`, `--full`, `--copy`, `--save [PATH]`, `--file <PATH>`, `--pin <PATH>`, `--delay <MS>`, `--record`, `--gif`).
+
+## Recording
+
+`reticle --record` opens the overlay: select an area and press `Enter`. Run it again, or press **Stop** on the bar, to finish. When you record a whole monitor there is no room next to the area, so the bar is visible in the recording. While you record part of the screen, a red outline marks the area; it stays outside the picture. Add `--gif` for a GIF, or `--full` to record a whole monitor. The first time, your desktop asks which monitor to share.
+
+Recording needs GStreamer (`gst-launch-1.0`) with its PipeWire plugin and an H.264 encoder (`nvh264enc`, `x264enc` or `openh264enc`, tried in that order). GIFs also need `ffmpeg`. Recordings are saved in the screenshots folder. Click the notification to open it.
+
+The two buttons in the `reticle --record` overlay let you pick the quality (Low, Medium, High) and the frame rate (30, 60 or 120 fps) before starting. Your choice is remembered and is also used by `Ctrl+R`, `Ctrl+G` and `--full`. They are saved as `record_quality` (`"low"`, `"medium"`, `"high"`) and `record_fps` in `~/.config/reticle/config.json`. For GIFs, the quality also sets the size and frame rate.
+
+## Command after saving
+
+Set `after_save` in `~/.config/reticle/config.json`. It runs after every saved screenshot and recording, but not after copying. `{file}` is replaced with the saved file:
+
+```json
+{ "after_save": ["dropline", "send", "{file}"] }
+```
 
 ## Shortcuts
 
@@ -45,6 +64,7 @@ Run `reticle --help` for all CLI flags (`--region`, `--full`, `--copy`, `--save 
 | `Shift` (while dragging) | Square crop/rect or 45° angle snap |
 | `G` | Toggle rounded frame, padding & drop shadow |
 | `O` / `Ctrl+O` | Extract text with offline OCR to clipboard |
+| `Ctrl+R` / `Ctrl+G` | Record the selection as MP4 / GIF (Linux) |
 | `Ctrl+P` | Pin crop as floating always-on-top preview |
 | `X` | Copy hovered pixel `#HEX` color |
 | `Ctrl+A` / `Arrow` / `Shift+Arrow` | Select full screen / nudge crop 1px or 10px |

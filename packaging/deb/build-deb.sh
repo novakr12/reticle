@@ -79,7 +79,8 @@ Maintainer: novakr12 <novakr12@users.noreply.github.com>
 Homepage: https://github.com/novakr12/reticle
 Installed-Size: ${installed_size}
 Depends: libc6, libgcc-s1, libxkbcommon0, hicolor-icon-theme
-Recommends: wl-clipboard, libtesseract5, tesseract-ocr-eng
+Recommends: wl-clipboard, libtesseract5, tesseract-ocr-eng, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly
+Suggests: ffmpeg
 Description: Fast screenshot, annotation, OCR, and pinned preview tool
  Lightweight native Rust screenshot utility built with iced and tiny-skia.
  Supports smart window and inner UI box snapping, non-destructive vector

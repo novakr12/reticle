@@ -45,7 +45,9 @@ pub fn capture_screen() -> io::Result<RgbaFrame> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::logical_desktop_bounds;
+pub(crate) use linux::monitor_pixels;
+#[cfg(target_os = "linux")]
+pub use linux::{logical_desktop_bounds, monitor_at};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -136,10 +138,12 @@ mod linux {
 
     struct OutputInfo {
         output: WlOutput,
+        name: String,
         logical_x: i32,
         logical_y: i32,
         logical_w: i32,
         logical_h: i32,
+        mode: (i32, i32),
         rotated: bool,
     }
 
@@ -192,10 +196,12 @@ mod linux {
                         let output = registry.bind(name, version.min(4), qh, idx);
                         state.outputs.push(OutputInfo {
                             output,
+                            name: String::new(),
                             logical_x: 0,
                             logical_y: 0,
                             logical_w: 0,
                             logical_h: 0,
+                            mode: (0, 0),
                             rotated: false,
                         });
                     }
@@ -273,15 +279,23 @@ mod linux {
             let Some(out) = state.outputs.get_mut(*idx) else {
                 return;
             };
-            if let wl_output::Event::Geometry {
-                x, y, transform, ..
-            } = event
-            {
-                out.rotated = transform != WEnum::Value(wl_output::Transform::Normal);
-                if out.logical_w == 0 {
-                    out.logical_x = x;
-                    out.logical_y = y;
+            match event {
+                wl_output::Event::Geometry {
+                    x, y, transform, ..
+                } => {
+                    out.rotated = transform != WEnum::Value(wl_output::Transform::Normal);
+                    if out.logical_w == 0 {
+                        out.logical_x = x;
+                        out.logical_y = y;
+                    }
                 }
+                wl_output::Event::Mode {
+                    flags: WEnum::Value(flags),
+                    width,
+                    height,
+                    ..
+                } if flags.contains(wl_output::Mode::Current) => out.mode = (width, height),
+                _ => {}
             }
         }
     }
@@ -307,6 +321,7 @@ mod linux {
                     out.logical_w = width;
                     out.logical_h = height;
                 }
+                zxdg_output_v1::Event::Name { name } => out.name = name,
                 _ => {}
             }
         }
@@ -450,6 +465,35 @@ mod linux {
         }
         queue.roundtrip(&mut state).map_err(io::Error::other)?;
         Ok((queue, state))
+    }
+
+    pub fn monitor_at(x: f32, y: f32) -> Option<(String, crate::Rect)> {
+        let (_queue, state) = connect_outputs().ok()?;
+        state.outputs.into_iter().find_map(|o| {
+            let area = crate::Rect::new(
+                o.logical_x as f32,
+                o.logical_y as f32,
+                o.logical_w as f32,
+                o.logical_h as f32,
+            );
+            let inside =
+                (area.x..area.x + area.w).contains(&x) && (area.y..area.y + area.h).contains(&y);
+            inside.then_some((o.name, area))
+        })
+    }
+
+    pub fn monitor_pixels(area: crate::Rect) -> (u32, u32) {
+        let mode = connect_outputs().ok().and_then(|(_queue, state)| {
+            let monitor = state.outputs.into_iter().find(|o| {
+                (o.logical_x as f32, o.logical_y as f32) == (area.x, area.y) && o.mode.0 > 0
+            })?;
+            Some((monitor.mode.0 as u32, monitor.mode.1 as u32))
+        });
+        match mode {
+            Some((w, h)) if (w > h) == (area.w > area.h) => (w, h),
+            Some((w, h)) => (h, w),
+            None => (area.w as u32, area.h as u32),
+        }
     }
 
     pub fn logical_desktop_bounds() -> Option<crate::Rect> {
@@ -696,61 +740,22 @@ mod linux {
             .build()
             .map_err(io::Error::other)?;
         rt.block_on(async {
-            use std::collections::HashMap;
-            use zbus::zvariant::OwnedValue;
-
             let conn = zbus::Connection::session()
                 .await
                 .map_err(io::Error::other)?;
-            let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
-                .destination("org.freedesktop.portal.Desktop")
-                .map_err(io::Error::other)?
-                .path("/org/freedesktop/portal/desktop")
-                .map_err(io::Error::other)?
-                .interface("org.freedesktop.portal.Screenshot")
-                .map_err(io::Error::other)?
-                .build()
-                .await
-                .map_err(io::Error::other)?;
-
-            let mut opts: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-            opts.insert("interactive", zbus::zvariant::Value::from(false));
-            let token = format!("reticle_{}", std::process::id());
-            opts.insert("handle_token", zbus::zvariant::Value::from(token.clone()));
-            let sender = conn
-                .unique_name()
-                .ok_or_else(|| io::Error::other("no D-Bus unique name"))?
-                .trim_start_matches(':')
-                .replace('.', "_");
-            let request = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
-            let req_proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
-                .destination("org.freedesktop.portal.Desktop")
-                .map_err(io::Error::other)?
-                .path(request)
-                .map_err(io::Error::other)?
-                .interface("org.freedesktop.portal.Request")
-                .map_err(io::Error::other)?
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build()
-                .await
-                .map_err(io::Error::other)?;
-            let mut stream = req_proxy
-                .receive_signal("Response")
-                .await
-                .map_err(io::Error::other)?;
-            let _handle: zbus::zvariant::OwnedObjectPath = proxy
-                .call("Screenshot", &("", opts))
-                .await
-                .map_err(io::Error::other)?;
-            use zbus::export::futures_core::Stream;
-            let msg = std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx))
-                .await
-                .ok_or_else(|| io::Error::other("portal response stream ended"))?;
-            let (code, results): (u32, HashMap<String, OwnedValue>) =
-                msg.body().deserialize().map_err(io::Error::other)?;
-            if code != 0 {
-                return Err(io::Error::other("portal screenshot cancelled or failed"));
-            }
+            let token = crate::portal::token("screenshot");
+            let options = std::collections::HashMap::from([
+                ("interactive", zbus::zvariant::Value::from(false)),
+                ("handle_token", zbus::zvariant::Value::from(token.as_str())),
+            ]);
+            let results = crate::portal::request(
+                &conn,
+                "org.freedesktop.portal.Screenshot",
+                "Screenshot",
+                &token,
+                &("", options),
+            )
+            .await?;
             let uri_val = results
                 .get("uri")
                 .ok_or_else(|| io::Error::other("portal response missing uri"))?;

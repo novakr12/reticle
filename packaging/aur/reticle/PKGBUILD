@@ -1,5 +1,5 @@
 pkgname=reticle
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc='Fast screenshot, annotation, OCR, and pinned preview tool'
 arch=('x86_64' 'aarch64')
@@ -15,6 +15,11 @@ optdepends=(
   'wl-clipboard: Wayland clipboard integration'
   'tesseract: offline OCR text extraction'
   'tesseract-data-eng: English language data for OCR'
+  'gst-plugin-pipewire: screen recording'
+  'gst-plugins-good: screen recording'
+  'gst-plugins-bad: screen recording'
+  'gst-plugins-ugly: screen recording'
+  'ffmpeg: GIF recording'
 )
 makedepends=('cargo' 'pkgconf')
 options=('!lto')

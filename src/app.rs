@@ -13,6 +13,7 @@ use reticle_core::config::Config;
 use reticle_core::detect::SnapMap;
 use reticle_core::ocr;
 use reticle_core::output;
+use reticle_core::record::Format;
 use reticle_core::render::{self, ExportStyle};
 use reticle_core::{ColorRgba, Point, Rect, RgbaFrame};
 use std::path::PathBuf;
@@ -116,6 +117,7 @@ pub struct LaunchContext {
     pub initial_crop: Option<Rect>,
     pub save_path: Option<PathBuf>,
     pub is_overlay: bool,
+    pub record: Option<Format>,
 }
 
 static LAUNCH_CTX: OnceLock<Mutex<Option<LaunchContext>>> = OnceLock::new();
@@ -176,6 +178,9 @@ pub enum Message {
     PinFinished(Result<(), String>),
     CopyAndExit,
     SaveImage,
+    Record(Format),
+    CycleRecordQuality,
+    CycleRecordFps,
     ExportFinished {
         result: Result<String, String>,
         exit_after: bool,
@@ -201,6 +206,7 @@ pub struct App {
     toast: Option<Toast>,
     config: Config,
     save_path: Option<PathBuf>,
+    record: Option<Format>,
     busy_export: bool,
     busy_ocr: bool,
     tool_pill_x: f32,
@@ -261,6 +267,7 @@ impl App {
             toast: None,
             config,
             save_path: ctx.save_path,
+            record: ctx.record,
             busy_export: false,
             busy_ocr: false,
             tool_pill_x,
@@ -384,6 +391,20 @@ impl App {
             .clamp_to(self.base_frame.width, self.base_frame.height)
     }
 
+    fn can_record(&self) -> bool {
+        cfg!(target_os = "linux") && self.is_overlay
+    }
+
+    fn primary_action(&self) -> (&'static str, Message) {
+        match (self.record, self.doc.crop.is_some()) {
+            (Some(format), true) => ("Record", Message::Record(format)),
+            (Some(format), false) => ("Record full", Message::Record(format)),
+            (None, _) if self.busy_export => ("Copying…", Message::CopyAndExit),
+            (None, true) => ("Copy", Message::CopyAndExit),
+            (None, false) => ("Copy full", Message::CopyAndExit),
+        }
+    }
+
     fn save_prefs(&self) {
         let cfg = self.config.clone();
         std::thread::spawn(move || {
@@ -414,6 +435,8 @@ impl App {
                     "s" => return self.update(Message::SaveImage),
                     "o" => return self.update(Message::OcrRegion),
                     "p" => return self.update(Message::PinImage),
+                    "r" if self.can_record() => return self.update(Message::Record(Format::Mp4)),
+                    "g" if self.can_record() => return self.update(Message::Record(Format::Gif)),
                     "a" => return self.update(Message::SelectFullScreen),
                     "z" if modifiers.shift() => return self.update(Message::Redo),
                     "z" => return self.update(Message::Undo),
@@ -425,7 +448,7 @@ impl App {
         }
 
         match key {
-            Key::Named(Named::Enter) => self.update(Message::CopyAndExit),
+            Key::Named(Named::Enter) => self.update(self.primary_action().1),
             Key::Named(Named::Delete | Named::Backspace) => self.update(Message::DeleteSelected),
             Key::Named(Named::ArrowLeft) => {
                 self.nudge_crop(if modifiers.shift() { -10.0 } else { -1.0 }, 0.0)
@@ -805,12 +828,14 @@ impl App {
                 let dir = self.config.effective_save_dir();
                 let explicit = self.save_path.clone();
                 let exit_after = self.config.save_exits;
+                let after_save = self.config.after_save.clone();
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let rendered = render::render_export(&base, crop, &anns, style);
                             let png = output::encode_png(&rendered)?;
                             let saved = output::save_png(&png, &dir, explicit.as_deref())?;
+                            output::run_after_save(&after_save, &saved)?;
                             Ok::<String, std::io::Error>(format!("Saved {}", saved.display()))
                         })
                         .await
@@ -819,6 +844,29 @@ impl App {
                     },
                     move |result| Message::ExportFinished { result, exit_after },
                 )
+            }
+            Message::Record(format) => {
+                match spawn_recorder(self.effective_crop(), &self.base_frame, format) {
+                    Ok(()) => iced::exit(),
+                    Err(err) => {
+                        self.set_toast(err, true);
+                        Task::none()
+                    }
+                }
+            }
+            Message::CycleRecordQuality => {
+                self.config.record_quality = self.config.record_quality.next();
+                self.save_prefs();
+                Task::none()
+            }
+            Message::CycleRecordFps => {
+                self.config.record_fps = match self.config.record_fps {
+                    30 => 60,
+                    60 => 120,
+                    _ => 30,
+                };
+                self.save_prefs();
+                Task::none()
             }
             Message::ExportFinished { result, exit_after } => {
                 self.busy_export = false;
@@ -1184,8 +1232,26 @@ impl App {
             hints.into()
         };
 
+        let (primary_label, primary_message) = self.primary_action();
         let mut right = row![].spacing(6).align_y(Alignment::Center);
         if self.doc.crop.is_some() {
+            if self.can_record() && self.record.is_none() {
+                for (label, key, format) in [
+                    ("Record", "Ctrl+R", Format::Mp4),
+                    ("GIF", "Ctrl+G", Format::Gif),
+                ] {
+                    right = right.push(
+                        button(
+                            row![text(label).size(11.5), kbd(key)]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                        )
+                        .padding([5, 9])
+                        .style(theme::subtle_button())
+                        .on_press(Message::Record(format)),
+                    );
+                }
+            }
             right = right.push(
                 button(
                     row![
@@ -1240,13 +1306,7 @@ impl App {
             right = right.push(
                 button(
                     row![
-                        text(if self.busy_export {
-                            "Copying…"
-                        } else {
-                            "Copy"
-                        })
-                        .size(11.5)
-                        .font(medium_font()),
+                        text(primary_label).size(11.5).font(medium_font()),
                         kbd_on_accent("↵"),
                     ]
                     .spacing(6)
@@ -1254,19 +1314,13 @@ impl App {
                 )
                 .padding([5, 11])
                 .style(theme::primary_button())
-                .on_press(Message::CopyAndExit),
+                .on_press(primary_message),
             );
         } else {
             right = right.push(
                 button(
                     row![
-                        text(if self.busy_export {
-                            "Copying…"
-                        } else {
-                            "Copy full"
-                        })
-                        .size(11.5)
-                        .font(medium_font()),
+                        text(primary_label).size(11.5).font(medium_font()),
                         kbd_on_accent("↵"),
                     ]
                     .spacing(6)
@@ -1274,8 +1328,25 @@ impl App {
                 )
                 .padding([5, 10])
                 .style(theme::primary_button())
-                .on_press(Message::CopyAndExit),
+                .on_press(primary_message),
             );
+        }
+
+        if self.record.is_some() {
+            right = right.push(
+                button(text(self.config.record_quality.label()).size(11.5))
+                    .padding([5, 9])
+                    .style(theme::subtle_button())
+                    .on_press(Message::CycleRecordQuality),
+            );
+            if self.record == Some(Format::Mp4) {
+                right = right.push(
+                    button(text(format!("{} fps", self.config.record_fps)).size(11.5))
+                        .padding([5, 9])
+                        .style(theme::subtle_button())
+                        .on_press(Message::CycleRecordFps),
+                );
+            }
         }
 
         right = right.push(
@@ -1350,6 +1421,33 @@ fn spawn_pinned_preview(
         .spawn()
         .map_err(|e| format!("Failed to spawn pin window: {e}"))?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_recorder(crop: Rect, frame: &RgbaFrame, format: Format) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let region = reticle_core::record::frame_to_desktop(crop, frame.width, frame.height);
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot find reticle binary: {e}"))?;
+    let mut command = Command::new(exe);
+    command.arg("--record-region").arg(format!(
+        "{},{},{},{}",
+        region.x, region.y, region.w, region.h
+    ));
+    if format == Format::Gif {
+        command.arg("--gif");
+    }
+    command
+        .env("ICED_BACKEND", "tiny-skia")
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start recording: {e}"))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_recorder(_crop: Rect, _frame: &RgbaFrame, _format: Format) -> Result<(), String> {
+    Err("Recording is only available on Linux".to_string())
 }
 
 fn medium_font() -> Font {
