@@ -2,17 +2,19 @@ mod app;
 mod canvas;
 mod icons;
 mod pin;
+#[cfg(target_os = "linux")]
+mod recorder;
 mod theme;
 
 use app::{App, LaunchContext};
-use reticle_core::capture;
 use reticle_core::config::Config;
-use reticle_core::output;
+use reticle_core::record::Format;
+use reticle_core::{Rect, capture, output};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct CliOptions {
     full: bool,
     copy: bool,
@@ -22,6 +24,9 @@ struct CliOptions {
     pin_file: Option<PathBuf>,
     cleanup_pin: bool,
     delay_ms: u64,
+    record: bool,
+    record_region: Option<Rect>,
+    gif: bool,
     help: bool,
     version: bool,
 }
@@ -36,6 +41,9 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         pin_file: None,
         cleanup_pin: false,
         delay_ms: 0,
+        record: false,
+        record_region: None,
+        gif: false,
         help: false,
         version: false,
     };
@@ -87,6 +95,20 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                     .map_err(|_| format!("invalid --delay value: {next}"))?;
                 i += 1;
             }
+            "--record" => {
+                opts.record = true;
+            }
+            "--record-region" => {
+                let region = args.get(i + 1).and_then(|value| parse_region(value));
+                if region.is_none() {
+                    return Err("--record-region requires X,Y,WIDTH,HEIGHT".to_string());
+                }
+                opts.record_region = region;
+                i += 1;
+            }
+            "--gif" => {
+                opts.gif = true;
+            }
             "--help" | "-h" => {
                 opts.help = true;
             }
@@ -100,7 +122,33 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         i += 1;
     }
 
+    if opts.gif && !opts.record && opts.record_region.is_none() {
+        return Err("--gif needs --record".to_string());
+    }
     Ok(opts)
+}
+
+fn parse_region(value: &str) -> Option<Rect> {
+    let numbers: Vec<f32> = value
+        .split(',')
+        .map(|n| n.parse().ok().filter(|n: &f32| n.is_finite()))
+        .collect::<Option<_>>()?;
+    let [x, y, w, h] = numbers[..] else {
+        return None;
+    };
+    (w > 0.0 && h > 0.0).then(|| Rect::new(x, y, w, h))
+}
+
+#[cfg(target_os = "linux")]
+fn record(region: Rect, format: Format) -> ! {
+    let code = match recorder::run(region, format) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("recording failed: {err}");
+            1
+        }
+    };
+    std::process::exit(code);
 }
 
 fn print_help() {
@@ -117,6 +165,8 @@ fn print_help() {
                --file <PATH>    Open an existing image for annotation\n\
                --pin <PATH>     Float an existing image as a pinned preview\n\
                --delay <MS>     Wait MS milliseconds before capturing\n\
+               --record         Record a region as MP4, or stop the running recording\n\
+               --gif            With --record, save a GIF instead\n\
            -h, --help           Show this help\n\
            -V, --version        Show version",
         env!("CARGO_PKG_VERSION")
@@ -160,8 +210,33 @@ fn main() {
         return;
     }
 
+    let format = if opts.gif { Format::Gif } else { Format::Mp4 };
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(region) = opts.record_region {
+            record(region, format);
+        }
+        if opts.record && reticle_core::record::stop_running() {
+            return;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if opts.record || opts.record_region.is_some() {
+        eprintln!("recording is only available on Linux");
+        std::process::exit(1);
+    }
+
     if opts.delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(opts.delay_ms));
+    }
+
+    #[cfg(target_os = "linux")]
+    if opts.record && opts.full {
+        let Some(desktop) = capture::logical_desktop_bounds() else {
+            eprintln!("recording failed: no Wayland display detected");
+            std::process::exit(1);
+        };
+        record(desktop, format);
     }
 
     let frame = match &opts.input_file {
@@ -193,7 +268,13 @@ fn main() {
         if opts.save {
             let cfg = Config::load();
             match output::save_png(&png, &cfg.effective_save_dir(), opts.save_path.as_deref()) {
-                Ok(path) => println!("{}", path.display()),
+                Ok(path) => {
+                    println!("{}", path.display());
+                    if let Err(err) = output::run_after_save(&cfg.after_save, &path) {
+                        eprintln!("{err}");
+                        std::process::exit(1);
+                    }
+                }
                 Err(err) => {
                     eprintln!("save failed: {err}");
                     std::process::exit(1);
@@ -218,6 +299,7 @@ fn main() {
         initial_crop,
         save_path: opts.save_path,
         is_overlay: fullscreen,
+        record: opts.record.then_some(format),
     });
 
     #[cfg(target_os = "linux")]
@@ -269,6 +351,18 @@ mod tests {
         let pin = parse_args(&["--pin".into(), "tmp.png".into(), "--cleanup".into()]).expect("pin");
         assert_eq!(pin.pin_file, Some(PathBuf::from("tmp.png")));
         assert!(pin.cleanup_pin);
+
+        let gif = parse_args(&["--record".into(), "--gif".into()]).expect("gif");
+        assert!(gif.record && gif.gif);
+        assert!(parse_args(&["--gif".into()]).is_err());
+        let region = parse_args(&["--record-region".into(), "-1920,0,640.5,360".into()]);
+        assert_eq!(
+            region.expect("region").record_region,
+            Some(Rect::new(-1920.0, 0.0, 640.5, 360.0))
+        );
+        for bad in ["1,2,3", "1,2,0,4", "1,2,NaN,4", "a,b,c,d"] {
+            assert!(parse_args(&["--record-region".into(), bad.into()]).is_err());
+        }
 
         assert!(parse_args(&["--unknown".into()]).is_err());
         assert!(parse_args(&["--delay".into(), "abc".into()]).is_err());

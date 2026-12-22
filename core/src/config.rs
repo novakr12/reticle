@@ -4,6 +4,33 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl Quality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Low,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -15,6 +42,9 @@ pub struct Config {
     pub frame_radius: f32,
     pub copy_exits: bool,
     pub save_exits: bool,
+    pub after_save: Vec<String>,
+    pub record_quality: Quality,
+    pub record_fps: u32,
 }
 
 impl Default for Config {
@@ -28,6 +58,9 @@ impl Default for Config {
             frame_radius: 12.0,
             copy_exits: true,
             save_exits: false,
+            after_save: Vec::new(),
+            record_quality: Quality::Medium,
+            record_fps: 60,
         }
     }
 }
@@ -107,6 +140,13 @@ mod tests {
             frame_radius: 16.0,
             copy_exits: false,
             save_exits: true,
+            after_save: vec![
+                "dropline".to_string(),
+                "send".to_string(),
+                "{file}".to_string(),
+            ],
+            record_quality: Quality::High,
+            record_fps: 30,
         };
         cfg.save_to(&path).expect("save config");
         let loaded = Config::load_from(&path);
@@ -129,5 +169,11 @@ mod tests {
         assert_eq!(partial.default_color_hex, "#EF4444");
         assert_eq!(partial.frame_padding, 32);
         assert!(partial.copy_exits);
+        assert!(partial.after_save.is_empty());
+        assert_eq!(partial.record_quality, Quality::Medium);
+        assert_eq!(partial.record_fps, 60);
+        let quality: Config =
+            serde_json::from_str(r#"{"record_quality":"low"}"#).expect("parse quality");
+        assert_eq!(quality.record_quality, Quality::Low);
     }
 }

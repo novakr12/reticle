@@ -1,5 +1,6 @@
 use crate::{RgbaFrame, now_unix_secs, write_file_atomic};
 use image::ImageEncoder;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -89,20 +90,69 @@ pub fn save_png(png_bytes: &[u8], dir: &Path, explicit_path: Option<&Path>) -> i
             }
             p.to_path_buf()
         }
-        None => {
-            fs::create_dir_all(dir)?;
-            let stamp = format_timestamp(now_unix_secs());
-            let mut candidate = dir.join(format!("reticle-{stamp}.png"));
-            let mut suffix = 1usize;
-            while candidate.exists() && suffix < 1_000 {
-                candidate = dir.join(format!("reticle-{stamp}-{suffix}.png"));
-                suffix += 1;
-            }
-            candidate
-        }
+        None => timestamped_path(dir, "png")?,
     };
     write_file_atomic(&target, png_bytes)?;
     Ok(target)
+}
+
+pub fn timestamped_path(dir: &Path, extension: &str) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let stamp = format_timestamp(now_unix_secs());
+    let mut candidate = dir.join(format!("reticle-{stamp}.{extension}"));
+    let mut suffix = 1usize;
+    while candidate.exists() && suffix < 1_000 {
+        candidate = dir.join(format!("reticle-{stamp}-{suffix}.{extension}"));
+        suffix += 1;
+    }
+    Ok(candidate)
+}
+
+pub fn run_after_save(command: &[String], file: &Path) -> io::Result<()> {
+    let Some((program, args)) = command.split_first() else {
+        return Ok(());
+    };
+    let mut child = match std::process::Command::new(program)
+        .args(after_save_args(args, file))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("Saved, but could not run {program}: {e}"),
+            ));
+        }
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn after_save_args(args: &[String], file: &Path) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut replaced = false;
+    for arg in args {
+        if arg == "{file}" {
+            out.push(file.as_os_str().to_owned());
+            replaced = true;
+        } else if arg.contains("{file}") {
+            out.push(OsString::from(
+                arg.replace("{file}", &file.to_string_lossy()),
+            ));
+            replaced = true;
+        } else {
+            out.push(OsString::from(arg));
+        }
+    }
+    if !replaced {
+        out.push(file.as_os_str().to_owned());
+    }
+    out
 }
 
 #[cfg(target_os = "linux")]
@@ -171,5 +221,34 @@ mod tests {
         let saved_bytes = fs::read(&saved).expect("read saved");
         assert_eq!(saved_bytes, bytes);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn after_save_args_substitutes_and_appends_file() {
+        let file = Path::new("/tmp/shot.png");
+
+        let exact = after_save_args(&["{file}".to_string()], file);
+        assert_eq!(exact, vec![OsString::from("/tmp/shot.png")]);
+
+        let embedded = after_save_args(&["--file={file}".to_string()], file);
+        assert_eq!(embedded, vec![OsString::from("--file=/tmp/shot.png")]);
+
+        let appended = after_save_args(&["send".to_string()], file);
+        assert_eq!(
+            appended,
+            vec![OsString::from("send"), OsString::from("/tmp/shot.png")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_after_save_reports_missing_program() {
+        let err = run_after_save(
+            &["reticle-no-such-program".to_string()],
+            Path::new("/tmp/a.png"),
+        )
+        .expect_err("missing program must fail");
+        assert!(err.to_string().contains("Saved, but could not run"));
+        assert!(run_after_save(&[], Path::new("/tmp/a.png")).is_ok());
     }
 }

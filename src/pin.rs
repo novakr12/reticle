@@ -279,12 +279,15 @@ impl PinApp {
                 self.busy = true;
                 let frame = Arc::clone(&self.frame);
                 let dir = self.config.effective_save_dir();
+                let after_save = self.config.after_save.clone();
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let png = output::encode_png(&frame).map_err(|e| e.to_string())?;
                             let saved =
                                 output::save_png(&png, &dir, None).map_err(|e| e.to_string())?;
+                            output::run_after_save(&after_save, &saved)
+                                .map_err(|e| e.to_string())?;
                             Ok::<String, String>(format!(
                                 "Saved {}",
                                 saved.file_name().and_then(|n| n.to_str()).unwrap_or("PNG")

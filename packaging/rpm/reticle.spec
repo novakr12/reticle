@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -25,6 +25,12 @@ Requires:       hicolor-icon-theme
 Recommends:     wl-clipboard
 Recommends:     tesseract-libs
 Recommends:     tesseract-langpack-eng
+Recommends:     gstreamer1
+Recommends:     gstreamer1-plugins-good
+Recommends:     gstreamer1-plugins-bad-free
+Recommends:     gstreamer1-plugin-openh264
+Recommends:     pipewire-gstreamer
+Suggests:       ffmpeg-free
 
 %description
 Reticle is a lightweight, local-first screenshot and annotation tool built in
@@ -74,6 +80,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.3-1
+- Record the screen as MP4 or GIF with selectable quality and frame rate, and run a command after saving
+
 * Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.2-1
 - Fix captures and window snapping on scaled, rotated, and multi-monitor layouts, and make portal screenshots reliable
 

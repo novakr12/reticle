@@ -4,6 +4,9 @@ pub mod config;
 pub mod detect;
 pub mod ocr;
 pub mod output;
+#[cfg(target_os = "linux")]
+mod portal;
+pub mod record;
 pub mod render;
 
 use serde::{Deserialize, Serialize};
