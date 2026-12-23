@@ -8,6 +8,7 @@ pub mod output;
 mod portal;
 pub mod record;
 pub mod render;
+pub mod shapes;
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};

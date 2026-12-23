@@ -1,6 +1,6 @@
 [package]
 name = "reticle-core"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "Core capture, annotation, and rendering library for Reticle"
 license = "AGPL-3.0-or-later"

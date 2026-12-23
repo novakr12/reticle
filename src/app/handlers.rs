@@ -1,0 +1,247 @@
+use super::*;
+
+impl App {
+    pub(super) fn on_set_crop(&mut self, crop: Option<Rect>) -> Task<Message> {
+        let first_crop = self.doc.crop.is_none() && crop.is_some();
+        self.doc.crop = crop;
+        if crop.is_some() {
+            self.hover_box_target = None;
+            self.hover_box_anim = None;
+        } else {
+            self.toolbar_slide = 0.0;
+        }
+        if first_crop && self.active_tool == ToolKind::Select {
+            self.active_tool = ToolKind::Arrow;
+        }
+        Task::none()
+    }
+
+    pub(super) fn on_add_annotation(&mut self, kind: AnnotationKind) -> Task<Message> {
+        let is_privacy = kind.hides_pixels();
+        self.doc
+            .push_annotation(self.active_color, self.stroke_width, kind);
+        if is_privacy {
+            self.rebuild_display_handle();
+        }
+        self.selected_annotation = None;
+        Task::none()
+    }
+
+    pub(super) fn on_translate_annotation(&mut self, id: u64, dx: f32, dy: f32) -> Task<Message> {
+        let is_privacy = self
+            .doc
+            .annotations
+            .iter()
+            .any(|a| a.id == id && a.kind.hides_pixels());
+        self.doc.snapshot();
+        self.doc.translate(id, dx, dy);
+        if is_privacy {
+            self.rebuild_display_handle();
+        }
+        Task::none()
+    }
+
+    pub(super) fn on_delete_selected(&mut self) -> Task<Message> {
+        if let Some(id) = self.selected_annotation.take() {
+            let is_privacy = self
+                .doc
+                .annotations
+                .iter()
+                .any(|a| a.id == id && a.kind.hides_pixels());
+            self.doc.remove(id);
+            if is_privacy {
+                self.rebuild_display_handle();
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn on_commit_text_input(&mut self) -> Task<Message> {
+        if let Some((pos, content)) = self.pending_text.take()
+            && !content.trim().is_empty()
+        {
+            let font_size = (self.stroke_width * 3.5 + 8.0).clamp(14.0, 42.0);
+            self.doc.push_annotation(
+                self.active_color,
+                self.stroke_width,
+                AnnotationKind::Text {
+                    pos,
+                    content: content.trim().to_string(),
+                    font_size,
+                },
+            );
+        }
+        Task::none()
+    }
+
+    pub(super) fn on_hover_box_changed(&mut self, next: Option<Rect>) -> Task<Message> {
+        self.hover_box_target = next;
+        match next {
+            None => {
+                self.hover_box_anim = None;
+            }
+            Some(_) if self.hover_box_anim.is_none() => {
+                self.hover_box_anim = next;
+            }
+            Some(_) => {}
+        }
+        Task::none()
+    }
+
+    pub(super) fn on_animation_frame(&mut self, now: Instant) -> Task<Message> {
+        let dt = self
+            .last_frame
+            .map(|prev| (now - prev).as_secs_f32())
+            .unwrap_or(1.0 / 120.0)
+            .clamp(0.001, 0.05);
+        self.last_frame = Some(now);
+        let t_ui = 1.0 - (-dt * 26.0_f32).exp();
+        let t_box = 1.0 - (-dt * 24.0_f32).exp();
+
+        let (target_tx, target_tw) = tool_slot_geometry(self.active_tool);
+        self.tool_pill_x = damp_towards(self.tool_pill_x, target_tx, t_ui, 0.25);
+        self.tool_pill_w = damp_towards(self.tool_pill_w, target_tw, t_ui, 0.25);
+
+        let target_sx = stroke_slot_x(self.stroke_width);
+        self.stroke_pill_x = damp_towards(self.stroke_pill_x, target_sx, t_ui, 0.25);
+
+        let target_tb = if self.doc.crop.is_some() { 1.0 } else { 0.0 };
+        self.toolbar_slide = damp_towards(self.toolbar_slide, target_tb, t_ui, 0.005);
+
+        if let (Some(cur), Some(tgt)) = (self.hover_box_anim, self.hover_box_target) {
+            self.hover_box_anim = Some(damp_rect(cur, tgt, t_box, 0.35));
+        }
+
+        if !self.is_animating() {
+            self.last_frame = None;
+        }
+        Task::none()
+    }
+
+    pub(super) fn on_ocr_region(&mut self) -> Task<Message> {
+        if self.busy_ocr {
+            return Task::none();
+        }
+        self.busy_ocr = true;
+        let base = Arc::clone(&self.base_frame);
+        let crop = self.effective_crop();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let cropped = base.crop(crop);
+                    let extracted = ocr::extract_text(&cropped)?;
+                    if extracted.is_empty() {
+                        return Err("No text detected".to_string());
+                    }
+                    output::copy_text_to_clipboard(&extracted)
+                        .map_err(|e| format!("Copy failed: {e}"))?;
+                    let lines = extracted.lines().count();
+                    let msg = if lines > 1 {
+                        format!("Copied {lines} lines")
+                    } else {
+                        format!("Copied {} chars", extracted.chars().count())
+                    };
+                    Ok::<String, String>(msg)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            },
+            Message::OcrFinished,
+        )
+    }
+
+    pub(super) fn on_pin_image(&mut self) -> Task<Message> {
+        if self.busy_export {
+            return Task::none();
+        }
+        self.busy_export = true;
+        let base = Arc::clone(&self.base_frame);
+        let crop = self.effective_crop();
+        let anns = self.doc.annotations.clone();
+        let style = self.export_style();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || spawn_pinned_preview(&base, crop, &anns, style))
+                    .await
+                    .map_err(|e| e.to_string())?
+            },
+            Message::PinFinished,
+        )
+    }
+
+    pub(super) fn on_copy_and_exit(&mut self) -> Task<Message> {
+        if self.busy_export {
+            return Task::none();
+        }
+        self.busy_export = true;
+        let base = Arc::clone(&self.base_frame);
+        let crop = self.effective_crop();
+        let anns = self.doc.annotations.clone();
+        let style = self.export_style();
+        let exit_after = self.config.copy_exits;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let rendered = render::render_export(&base, crop, &anns, style);
+                    let png = output::encode_png(&rendered)?;
+                    output::copy_png_to_clipboard(&png, &rendered)?;
+                    Ok::<String, std::io::Error>("Copied to clipboard".to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+            },
+            move |result| Message::ExportFinished { result, exit_after },
+        )
+    }
+
+    pub(super) fn on_save_image(&mut self) -> Task<Message> {
+        if self.busy_export {
+            return Task::none();
+        }
+        self.busy_export = true;
+        let base = Arc::clone(&self.base_frame);
+        let crop = self.effective_crop();
+        let anns = self.doc.annotations.clone();
+        let style = self.export_style();
+        let dir = self.config.effective_save_dir();
+        let explicit = self.save_path.clone();
+        let exit_after = self.config.save_exits;
+        let after_save = self.config.after_save.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let rendered = render::render_export(&base, crop, &anns, style);
+                    let png = output::encode_png(&rendered)?;
+                    let saved = output::save_png(&png, &dir, explicit.as_deref())?;
+                    output::run_after_save(&after_save, &saved)?;
+                    Ok::<String, std::io::Error>(format!("Saved {}", saved.display()))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+            },
+            move |result| Message::ExportFinished { result, exit_after },
+        )
+    }
+
+    pub(super) fn on_export_finished(
+        &mut self,
+        result: Result<String, String>,
+        exit_after: bool,
+    ) -> Task<Message> {
+        self.busy_export = false;
+        match result {
+            Ok(msg) => {
+                if exit_after {
+                    return iced::exit();
+                }
+                self.set_toast(msg, false);
+            }
+            Err(err) => {
+                self.set_toast(err, true);
+            }
+        }
+        Task::none()
+    }
+}

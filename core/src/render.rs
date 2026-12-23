@@ -1,5 +1,6 @@
 use crate::annotations::{Annotation, AnnotationKind};
-use crate::{ColorRgba, Point, Rect, RgbaFrame};
+use crate::shapes::{Outline, Shape, annotation_shapes};
+use crate::{ColorRgba, Rect, RgbaFrame};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use std::sync::OnceLock;
 use tiny_skia::{
@@ -100,25 +101,23 @@ fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize)
     if w == 0 || h == 0 {
         return;
     }
-    for y in 0..h {
-        let row = y * w * 4;
+    let stride = w * 4;
+    for (src, dst) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(stride)) {
+        let mut sums = [0u32; 4];
+        for x in 0..r.min(w) {
+            add_pixel(&mut sums, &src[x * 4..]);
+        }
         for x in 0..w {
-            let x0 = x.saturating_sub(r);
-            let x1 = (x + r).min(w - 1);
-            let count = (x1 - x0 + 1) as u32;
-            let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
-            for sx in x0..=x1 {
-                let idx = row + sx * 4;
-                sr += u32::from(src[idx]);
-                sg += u32::from(src[idx + 1]);
-                sb += u32::from(src[idx + 2]);
-                sa += u32::from(src[idx + 3]);
+            if x + r < w {
+                add_pixel(&mut sums, &src[(x + r) * 4..]);
             }
-            let out_idx = row + x * 4;
-            dst[out_idx] = (sr / count) as u8;
-            dst[out_idx + 1] = (sg / count) as u8;
-            dst[out_idx + 2] = (sb / count) as u8;
-            dst[out_idx + 3] = (sa / count) as u8;
+            if x > r {
+                remove_pixel(&mut sums, &src[(x - r - 1) * 4..]);
+            }
+            let scale = mean_scale(window_len(x, r, w));
+            for (out, sum) in dst[x * 4..x * 4 + 4].iter_mut().zip(sums) {
+                *out = ((sum * scale) >> MEAN_SHIFT) as u8;
+            }
         }
     }
 }
@@ -128,26 +127,51 @@ fn box_blur_vertical(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
         return;
     }
     let stride = w * 4;
-    for y in 0..h {
-        let y0 = y.saturating_sub(r);
-        let y1 = (y + r).min(h - 1);
-        let count = (y1 - y0 + 1) as u32;
-        for x in 0..w {
-            let col = x * 4;
-            let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
-            for sy in y0..=y1 {
-                let idx = sy * stride + col;
-                sr += u32::from(src[idx]);
-                sg += u32::from(src[idx + 1]);
-                sb += u32::from(src[idx + 2]);
-                sa += u32::from(src[idx + 3]);
-            }
-            let out_idx = y * stride + col;
-            dst[out_idx] = (sr / count) as u8;
-            dst[out_idx + 1] = (sg / count) as u8;
-            dst[out_idx + 2] = (sb / count) as u8;
-            dst[out_idx + 3] = (sa / count) as u8;
+    let row = |y: usize| &src[y * stride..(y + 1) * stride];
+    let mut sums = vec![0u32; stride];
+    let add = |sums: &mut [u32], y: usize| {
+        for (sum, px) in sums.iter_mut().zip(row(y)) {
+            *sum += u32::from(*px);
         }
+    };
+    for y in 0..r.min(h) {
+        add(&mut sums, y);
+    }
+    for (y, out) in dst.chunks_exact_mut(stride).enumerate() {
+        if y + r < h {
+            add(&mut sums, y + r);
+        }
+        if y > r {
+            for (sum, px) in sums.iter_mut().zip(row(y - r - 1)) {
+                *sum -= u32::from(*px);
+            }
+        }
+        let scale = mean_scale(window_len(y, r, h));
+        for (out, sum) in out.iter_mut().zip(&sums) {
+            *out = ((sum * scale) >> MEAN_SHIFT) as u8;
+        }
+    }
+}
+
+const MEAN_SHIFT: u32 = 21;
+
+fn mean_scale(count: usize) -> u32 {
+    (1u32 << MEAN_SHIFT).div_ceil(count as u32)
+}
+
+fn window_len(at: usize, r: usize, len: usize) -> usize {
+    (at + r).min(len - 1) - at.saturating_sub(r) + 1
+}
+
+fn add_pixel(sums: &mut [u32; 4], px: &[u8]) {
+    for (sum, value) in sums.iter_mut().zip(px) {
+        *sum += u32::from(*value);
+    }
+}
+
+fn remove_pixel(sums: &mut [u32; 4], px: &[u8]) {
+    for (sum, value) in sums.iter_mut().zip(px) {
+        *sum -= u32::from(*value);
     }
 }
 
@@ -165,31 +189,84 @@ fn blit_patch(dst: &mut RgbaFrame, patch: &RgbaFrame, dst_x: u32, dst_y: u32) {
     }
 }
 
-pub fn hide_pixels(frame: &mut RgbaFrame, annotations: &[Annotation], ox: f32, oy: f32) {
+type PixelArea = (u32, u32, u32, u32);
+
+struct HiddenPatch {
+    made_from: Vec<AnnotationKind>,
+    area: PixelArea,
+    pixels: RgbaFrame,
+}
+
+#[derive(Default)]
+pub struct PatchCache(Vec<HiddenPatch>);
+
+pub fn hide_pixels(
+    frame: &mut RgbaFrame,
+    annotations: &[Annotation],
+    ox: f32,
+    oy: f32,
+    cache: &mut PatchCache,
+) {
+    let mut bars = Vec::new();
     for ann in annotations {
         if let AnnotationKind::Censor { rect } = &ann.kind
-            && let Some((x, y, w, h)) = rect
+            && let Some(area) = rect
                 .translate(-ox, -oy)
                 .to_pixel_bounds(frame.width, frame.height)
         {
-            let bar = RgbaFrame::new_filled(w, h, ColorRgba::rgb(0, 0, 0));
-            blit_patch(frame, &bar, x, y);
+            let bar = RgbaFrame::new_filled(area.2, area.3, ColorRgba::rgb(0, 0, 0));
+            blit_patch(frame, &bar, area.0, area.1);
+            bars.push((area, &ann.kind));
         }
     }
+    let mut used: Vec<HiddenPatch> = Vec::new();
     for ann in annotations {
-        let patch = match &ann.kind {
-            AnnotationKind::Pixelate { rect, block_size } => {
-                pixelate_region(frame, rect.translate(-ox, -oy), *block_size)
-            }
-            AnnotationKind::Blur { rect, radius } => {
-                blur_region(frame, rect.translate(-ox, -oy), *radius)
-            }
-            _ => None,
+        let (AnnotationKind::Pixelate { rect, .. } | AnnotationKind::Blur { rect, .. }) = &ann.kind
+        else {
+            continue;
         };
-        if let Some((actual, patch)) = patch {
-            blit_patch(frame, &patch, actual.x as u32, actual.y as u32);
+        let rect = rect.translate(-ox, -oy);
+        let Some(area) = rect.to_pixel_bounds(frame.width, frame.height) else {
+            continue;
+        };
+        let mut made_from: Vec<AnnotationKind> = bars
+            .iter()
+            .filter(|(bar, _)| areas_overlap(*bar, area))
+            .map(|(_, kind)| (*kind).clone())
+            .collect();
+        for earlier in used.iter().filter(|p| areas_overlap(p.area, area)) {
+            made_from.extend_from_slice(&earlier.made_from);
         }
+        made_from.push(ann.kind.clone());
+
+        let patch = match cache.0.iter().position(|p| p.made_from == made_from) {
+            Some(at) => cache.0.swap_remove(at),
+            None => {
+                let made = match &ann.kind {
+                    AnnotationKind::Pixelate { block_size, .. } => {
+                        pixelate_region(frame, rect, *block_size)
+                    }
+                    AnnotationKind::Blur { radius, .. } => blur_region(frame, rect, *radius),
+                    _ => None,
+                };
+                let Some((_, pixels)) = made else {
+                    continue;
+                };
+                HiddenPatch {
+                    made_from,
+                    area,
+                    pixels,
+                }
+            }
+        };
+        blit_patch(frame, &patch.pixels, area.0, area.1);
+        used.push(patch);
     }
+    cache.0 = used;
+}
+
+fn areas_overlap(a: PixelArea, b: PixelArea) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
 }
 
 /// Composite the cropped base image, annotations, and optional beautified frame.
@@ -212,7 +289,13 @@ pub fn render_export(
     ));
 
     // Step 1: Apply destructive privacy filters in crop space first.
-    hide_pixels(&mut cropped, annotations, crop_x as f32, crop_y as f32);
+    hide_pixels(
+        &mut cropped,
+        annotations,
+        crop_x as f32,
+        crop_y as f32,
+        &mut PatchCache::default(),
+    );
 
     // Step 2: Paint vector annotations with tiny-skia.
     let mut pixmap = rgba_to_pixmap(&cropped);
@@ -282,206 +365,77 @@ fn skia_paint(color: ColorRgba) -> Paint<'static> {
 }
 
 fn draw_annotation(pixmap: &mut Pixmap, ann: &Annotation, ox: f32, oy: f32) {
-    let shift = |p: Point| (p.x - ox, p.y - oy);
-    match &ann.kind {
-        AnnotationKind::Arrow { start, end } => {
-            let (x0, y0) = shift(*start);
-            let (x1, y1) = shift(*end);
-            let dx = x1 - x0;
-            let dy = y1 - y0;
-            let len = (dx * dx + dy * dy).sqrt();
-            if len < 1.0 {
-                return;
-            }
-            let ux = dx / len;
-            let uy = dy / len;
-            let head_len = (ann.stroke * 4.0 + 10.0).min(len * 0.65);
-            let head_w = head_len * 0.62;
-            let shaft_end_x = x1 - ux * head_len * 0.72;
-            let shaft_end_y = y1 - uy * head_len * 0.72;
-
-            let paint = skia_paint(ann.color);
-            let mut pb = PathBuilder::new();
-            pb.move_to(x0, y0);
-            pb.line_to(shaft_end_x, shaft_end_y);
-            if let Some(path) = pb.finish() {
-                let stroke = Stroke {
-                    width: ann.stroke,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-            }
-
-            let left_x = x1 - ux * head_len - uy * head_w * 0.5;
-            let left_y = y1 - uy * head_len + ux * head_w * 0.5;
-            let right_x = x1 - ux * head_len + uy * head_w * 0.5;
-            let right_y = y1 - uy * head_len - ux * head_w * 0.5;
-            let mut head = PathBuilder::new();
-            head.move_to(x1, y1);
-            head.line_to(left_x, left_y);
-            head.line_to(right_x, right_y);
-            head.close();
-            if let Some(path) = head.finish() {
-                pixmap.fill_path(
-                    &path,
-                    &paint,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
-            }
-        }
-        AnnotationKind::Rect { rect } => {
-            let r = rect.normalized().translate(-ox, -oy);
-            if let Some(path) = rounded_rect_path(r.x, r.y, r.w, r.h, 4.0) {
-                let paint = skia_paint(ann.color);
-                let stroke = Stroke {
-                    width: ann.stroke,
-                    line_join: LineJoin::Round,
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        AnnotationKind::Highlight { start, end } => {
-            let (x0, y0) = shift(*start);
-            let (x1, y1) = shift(*end);
-            let mut pb = PathBuilder::new();
-            pb.move_to(x0, y0);
-            pb.line_to(x1, y1);
-            if let Some(path) = pb.finish() {
-                let paint = skia_paint(ann.color.with_alpha(96));
-                let stroke = Stroke {
-                    width: (ann.stroke * 4.2).max(16.0),
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        AnnotationKind::Freehand { points } => {
-            if points.is_empty() {
-                return;
-            }
-            let paint = skia_paint(ann.color);
-            if points.len() == 1 {
-                let (x, y) = shift(points[0]);
-                if let Some(circle) = PathBuilder::from_circle(x, y, (ann.stroke * 0.5).max(1.5)) {
+    let transform = Transform::from_translate(-ox, -oy);
+    for shape in annotation_shapes(&ann.kind, ann.color, ann.stroke, measure_text_width) {
+        match shape {
+            Shape::Fill { outline, color } => {
+                if let Some(path) = outline_path(&outline) {
                     pixmap.fill_path(
-                        &circle,
-                        &paint,
+                        &path,
+                        &skia_paint(color),
                         FillRule::Winding,
-                        Transform::identity(),
+                        transform,
                         None,
                     );
                 }
-                return;
             }
-            let mut pb = PathBuilder::new();
-            let (sx, sy) = shift(points[0]);
-            pb.move_to(sx, sy);
-            for pt in points.iter().skip(1) {
-                let (px, py) = shift(*pt);
-                pb.line_to(px, py);
+            Shape::Stroke {
+                outline,
+                color,
+                width,
+            } => {
+                if let Some(path) = outline_path(&outline) {
+                    let stroke = Stroke {
+                        width,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&path, &skia_paint(color), &stroke, transform, None);
+                }
             }
-            if let Some(path) = pb.finish() {
-                let stroke = Stroke {
-                    width: ann.stroke,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
+            Shape::Label {
+                text,
+                at,
+                size,
+                centered,
+            } => {
+                let (dx, dy) = if centered {
+                    (measure_text_width(&text, size) * 0.5, size * 0.5)
+                } else {
+                    (0.0, 0.0)
                 };
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        AnnotationKind::Callout { center, number } => {
-            let (cx, cy) = shift(*center);
-            let radius = (ann.stroke * 2.4 + 10.0).max(15.0);
-            if let Some(circle) = PathBuilder::from_circle(cx, cy, radius) {
-                pixmap.fill_path(
-                    &circle,
-                    &skia_paint(ann.color),
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
-                let ring = Stroke {
-                    width: 2.0,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(
-                    &circle,
-                    &skia_paint(ColorRgba::WHITE),
-                    &ring,
-                    Transform::identity(),
-                    None,
+                draw_text_on_pixmap(
+                    &mut pixmap.as_mut(),
+                    &text,
+                    at.x - ox - dx,
+                    at.y - oy - dy,
+                    size,
+                    ColorRgba::WHITE,
                 );
             }
-            let label = number.to_string();
-            let font_size = radius * 1.1;
-            let text_w = measure_text_width(&label, font_size);
-            let text_x = cx - text_w * 0.5;
-            let text_y = cy - font_size * 0.5;
-            draw_text_on_pixmap(
-                &mut pixmap.as_mut(),
-                &label,
-                text_x,
-                text_y,
-                font_size,
-                ColorRgba::WHITE,
-            );
         }
-        AnnotationKind::Text {
-            pos,
-            content,
-            font_size,
-        } => {
-            if content.trim().is_empty() {
-                return;
-            }
-            let (tx, ty) = shift(*pos);
-            let pad_x = 9.0_f32;
-            let pad_y = 6.0_f32;
-            let text_w = measure_text_width(content, *font_size);
-            let pill_w = text_w + pad_x * 2.0;
-            let pill_h = *font_size * 1.25 + pad_y * 2.0;
+    }
+}
 
-            if let Some(pill) = rounded_rect_path(tx, ty, pill_w, pill_h, 7.0) {
-                pixmap.fill_path(
-                    &pill,
-                    &skia_paint(ColorRgba::rgba(0x0F, 0x10, 0x14, 224)),
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
-                let border = Stroke {
-                    width: 1.5,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(
-                    &pill,
-                    &skia_paint(ann.color),
-                    &border,
-                    Transform::identity(),
-                    None,
-                );
+fn outline_path(outline: &Outline) -> Option<tiny_skia::Path> {
+    match outline {
+        Outline::Line(points) | Outline::Polygon(points) => {
+            let (first, rest) = points.split_first()?;
+            let mut pb = PathBuilder::new();
+            pb.move_to(first.x, first.y);
+            for point in rest {
+                pb.line_to(point.x, point.y);
             }
-            draw_text_on_pixmap(
-                &mut pixmap.as_mut(),
-                content,
-                tx + pad_x,
-                ty + pad_y,
-                *font_size,
-                ColorRgba::WHITE,
-            );
+            if matches!(outline, Outline::Polygon(_)) {
+                pb.close();
+            }
+            pb.finish()
         }
-        AnnotationKind::Pixelate { .. }
-        | AnnotationKind::Blur { .. }
-        | AnnotationKind::Censor { .. } => {}
+        Outline::RoundedRect(rect, radius) => {
+            rounded_rect_path(rect.x, rect.y, rect.w, rect.h, *radius)
+        }
+        Outline::Circle(center, radius) => PathBuilder::from_circle(center.x, center.y, *radius),
     }
 }
 
@@ -612,7 +566,7 @@ fn load_system_font() -> Option<&'static FontArc> {
     .as_ref()
 }
 
-fn measure_text_width(text: &str, font_size: f32) -> f32 {
+pub(crate) fn measure_text_width(text: &str, font_size: f32) -> f32 {
     if let Some(font) = load_system_font() {
         let scale = PxScale::from(font_size);
         let scaled = font.as_scaled(scale);
@@ -708,6 +662,38 @@ fn blend_pixel(data: &mut [u8], width: usize, x: usize, y: usize, color: ColorRg
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Point;
+
+    fn pattern_bytes(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i.wrapping_mul(2654435761usize) >> 7) as u8)
+            .collect()
+    }
+
+    fn slow_box_blur(src: &[u8], w: usize, h: usize, r: usize, horizontal: bool) -> Vec<u8> {
+        let mut out = vec![0u8; src.len()];
+        let line_len = if horizontal { w } else { h };
+        for y in 0..h {
+            for x in 0..w {
+                let at = if horizontal { x } else { y };
+                let lo = at.saturating_sub(r);
+                let hi = (at + r).min(line_len - 1);
+                let count = (hi - lo + 1) as u32;
+                let pixel = |k: usize| {
+                    let (px, py) = if horizontal { (k, y) } else { (x, k) };
+                    (py * w + px) * 4
+                };
+                for c in 0..4 {
+                    let mut sum = 0u32;
+                    for k in lo..=hi {
+                        sum += u32::from(src[pixel(k) + c]);
+                    }
+                    out[pixel(at) + c] = (sum / count) as u8;
+                }
+            }
+        }
+        out
+    }
 
     #[test]
     fn pixelate_averages_block_and_blur_smooths_edge() {
@@ -830,5 +816,98 @@ mod tests {
             },
         );
         assert_eq!((framed.width, framed.height), (140, 110));
+    }
+
+    #[test]
+    fn blur_equals_a_plain_average_of_the_window() {
+        for (w, h) in [(1usize, 1usize), (1, 9), (9, 1), (7, 5), (40, 23)] {
+            let src = pattern_bytes(w * h * 4);
+            for r in [1usize, 3, 12, 32] {
+                let mut horizontal = vec![0u8; src.len()];
+                box_blur_horizontal(&src, &mut horizontal, w, h, r);
+                assert_eq!(
+                    horizontal,
+                    slow_box_blur(&src, w, h, r, true),
+                    "h {w}x{h} r={r}"
+                );
+                let mut vertical = vec![0u8; src.len()];
+                box_blur_vertical(&src, &mut vertical, w, h, r);
+                assert_eq!(
+                    vertical,
+                    slow_box_blur(&src, w, h, r, false),
+                    "v {w}x{h} r={r}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remembered_patches_match_a_fresh_render() {
+        let base = RgbaFrame {
+            width: 80,
+            height: 60,
+            pixels: pattern_bytes(80 * 60 * 4),
+        };
+        let filters = [
+            Annotation {
+                id: 1,
+                color: ColorRgba::RED,
+                stroke: 4.0,
+                kind: AnnotationKind::Blur {
+                    rect: Rect::new(5.0, 5.0, 40.0, 30.0),
+                    radius: 6,
+                },
+            },
+            Annotation {
+                id: 2,
+                color: ColorRgba::RED,
+                stroke: 4.0,
+                kind: AnnotationKind::Pixelate {
+                    rect: Rect::new(30.0, 20.0, 30.0, 25.0),
+                    block_size: 7,
+                },
+            },
+            Annotation {
+                id: 3,
+                color: ColorRgba::RED,
+                stroke: 4.0,
+                kind: AnnotationKind::Censor {
+                    rect: Rect::new(20.0, 10.0, 15.0, 20.0),
+                },
+            },
+            Annotation {
+                id: 4,
+                color: ColorRgba::RED,
+                stroke: 4.0,
+                kind: AnnotationKind::Blur {
+                    rect: Rect::new(25.0, 25.0, 40.0, 30.0),
+                    radius: 9,
+                },
+            },
+        ];
+        let orders: [&[usize]; 7] = [
+            &[0, 1, 2, 3],
+            &[0, 1, 3],
+            &[1, 0, 2, 3],
+            &[0, 1, 2, 3],
+            &[3],
+            &[],
+            &[2, 3, 1, 0],
+        ];
+        let mut shared_cache = PatchCache::default();
+        for order in orders {
+            let annotations: Vec<Annotation> = order.iter().map(|&i| filters[i].clone()).collect();
+            let mut frame_a = base.clone();
+            let mut frame_b = base.clone();
+            hide_pixels(&mut frame_a, &annotations, 0.0, 0.0, &mut shared_cache);
+            hide_pixels(
+                &mut frame_b,
+                &annotations,
+                0.0,
+                0.0,
+                &mut PatchCache::default(),
+            );
+            assert_eq!(frame_a.pixels, frame_b.pixels, "order {order:?}");
+        }
     }
 }
