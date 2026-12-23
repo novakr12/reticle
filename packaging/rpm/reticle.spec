@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.7
+Version:        0.1.8
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -81,6 +81,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.8-1
+- Show a notification when a full screenshot is copied or saved from a shortcut
+
 * Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.7-1
 - Add a button that checks for new versions
 - Leave censored and blurred parts out of copied text

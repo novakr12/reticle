@@ -29,6 +29,7 @@ mod linux {
     const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
     const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
     const CLICK_TIMEOUT: Duration = Duration::from_secs(300);
+    const NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
     const MIN_SIDE: u32 = 16;
     const SMOOTH_BUFFERS: u32 = 8;
     const ANY_BUFFERS: u32 = 1;
@@ -565,10 +566,11 @@ mod linux {
 
     pub fn notify(title: &str, body: &str) {
         let _ = session_runtime().map(|runtime| {
-            runtime.block_on(async {
+            let send = async {
                 let conn = zbus::Connection::session().await?;
                 send_notification(&notifications(&conn).await?, title, body, &[]).await
-            })
+            };
+            runtime.block_on(async { tokio::time::timeout(NOTIFY_TIMEOUT, send).await })
         });
     }
 
