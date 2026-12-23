@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.6
+Version:        0.1.7
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -30,6 +30,7 @@ Recommends:     gstreamer1-plugins-good
 Recommends:     gstreamer1-plugins-bad-free
 Recommends:     gstreamer1-plugin-openh264
 Recommends:     pipewire-gstreamer
+Recommends:     curl
 Suggests:       ffmpeg-free
 
 %description
@@ -80,6 +81,11 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.7-1
+- Add a button that checks for new versions
+- Leave censored and blurred parts out of copied text
+- Keep selections from shrinking to nothing
+
 * Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.6-1
 - Make blur about ten times faster and redo only the blurs that changed
 - Draw shapes on screen the way they are saved

@@ -1,6 +1,6 @@
 pkgbase = reticle
 	pkgdesc = Fast screenshot, annotation, OCR, and pinned preview tool
-	pkgver = 0.1.6
+	pkgver = 0.1.7
 	pkgrel = 1
 	url = https://github.com/novakr12/reticle
 	arch = x86_64
@@ -20,8 +20,9 @@ pkgbase = reticle
 	optdepends = gst-plugins-bad: screen recording
 	optdepends = gst-plugins-ugly: screen recording
 	optdepends = ffmpeg: GIF recording
+	optdepends = curl: check for updates
 	options = !lto
-	source = reticle-0.1.6.tar.gz::https://github.com/novakr12/reticle/archive/refs/tags/v0.1.6.tar.gz
+	source = reticle-0.1.7.tar.gz::https://github.com/novakr12/reticle/archive/refs/tags/v0.1.7.tar.gz
 	sha256sums = SKIP
 
 pkgname = reticle
