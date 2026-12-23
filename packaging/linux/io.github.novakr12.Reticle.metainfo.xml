@@ -24,6 +24,16 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.7" date="2026-12-23">
+      <description>
+        <ul>
+          <li>Check for new versions from the bottom bar.</li>
+          <li>Copying text from a screenshot leaves out everything you censored or blurred.</li>
+          <li>A selection can no longer be shrunk to nothing.</li>
+          <li>Sharp full-size screenshots on Windows with display scaling.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.6" date="2026-12-23">
       <description>
         <p>Blurring no longer freezes the window, and shapes on screen look like the saved picture.</p>

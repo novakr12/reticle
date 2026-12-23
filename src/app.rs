@@ -17,6 +17,7 @@ use reticle_core::ocr;
 use reticle_core::output;
 use reticle_core::record::Format;
 use reticle_core::render::{self, ExportStyle};
+use reticle_core::updates::{self, UpdateCheck};
 use reticle_core::{ColorRgba, Point, Rect, RgbaFrame};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -188,6 +189,9 @@ pub enum Message {
         exit_after: bool,
     },
     ToastTick,
+    CheckForUpdates,
+    UpdateChecked(UpdateCheck),
+    OpenDownloads,
     Cancel,
 }
 
@@ -207,6 +211,7 @@ pub struct App {
     pending_text: Option<(Point, String)>,
     text_input_id: Id,
     toast: Option<Toast>,
+    update_check: UpdateCheck,
     config: Config,
     save_path: Option<PathBuf>,
     record: Option<Format>,
@@ -255,6 +260,7 @@ impl App {
             pending_text: None,
             text_input_id: Id::new("reticle-text-input"),
             toast: None,
+            update_check: UpdateCheck::default(),
             config,
             save_path: ctx.save_path,
             record: ctx.record,
@@ -647,6 +653,24 @@ impl App {
                 }
                 Task::none()
             }
+            Message::CheckForUpdates => {
+                self.update_check = UpdateCheck::Checking;
+                Task::perform(
+                    updates::check(env!("CARGO_PKG_VERSION")),
+                    Message::UpdateChecked,
+                )
+            }
+            Message::UpdateChecked(result) => {
+                self.update_check = result;
+                Task::none()
+            }
+            Message::OpenDownloads => match updates::open_downloads() {
+                Ok(()) => iced::exit(),
+                Err(err) => {
+                    self.set_toast(format!("Couldn't open the download page: {err}"), true);
+                    Task::none()
+                }
+            },
             Message::Cancel => iced::exit(),
         }
     }
@@ -938,6 +962,32 @@ impl App {
         row![quality, fps].spacing(6).into()
     }
 
+    fn update_button(&self) -> Element<'_, Message> {
+        let (label, color) = match &self.update_check {
+            UpdateCheck::Idle => (
+                concat!("v", env!("CARGO_PKG_VERSION")).to_string(),
+                theme::MUTED,
+            ),
+            UpdateCheck::Checking => ("Checking…".to_string(), theme::MUTED),
+            UpdateCheck::UpToDate => (
+                format!("v{} · up to date", env!("CARGO_PKG_VERSION")),
+                theme::MUTED,
+            ),
+            UpdateCheck::Available(version) => (format!("{version} is out"), theme::SUCCESS),
+            UpdateCheck::Failed(err) => (err.clone(), theme::DANGER),
+        };
+        let press = match &self.update_check {
+            UpdateCheck::Checking => None,
+            UpdateCheck::Available(_) => Some(Message::OpenDownloads),
+            _ => Some(Message::CheckForUpdates),
+        };
+        button(text(label).size(11).color(color))
+            .padding([5, 7])
+            .style(theme::subtle_button())
+            .on_press_maybe(press)
+            .into()
+    }
+
     fn view_bottom_bar(&self) -> Element<'_, Message> {
         let left: Element<'_, Message> = if let Some(toast) = &self.toast {
             let color = if toast.is_error {
@@ -1121,6 +1171,10 @@ impl App {
             .style(theme::subtle_button())
             .on_press(Message::Cancel),
         );
+
+        if self.doc.crop.is_none() {
+            right = right.push(self.update_button());
+        }
 
         let bar = row![left, v_divider(), right]
             .spacing(12)

@@ -125,10 +125,18 @@ impl App {
         self.busy_ocr = true;
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
+        let hidden: Vec<_> = self
+            .doc
+            .annotations
+            .iter()
+            .filter(|ann| ann.kind.hides_pixels())
+            .cloned()
+            .collect();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let cropped = base.crop(crop);
+                    let cropped =
+                        render::render_export(&base, crop, &hidden, ExportStyle::default());
                     let extracted = ocr::extract_text(&cropped)?;
                     if extracted.is_empty() {
                         return Err("No text detected".to_string());

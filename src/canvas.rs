@@ -726,6 +726,9 @@ impl ReticleCanvas<'_> {
                 return Some(canvas::Action::request_redraw().and_capture());
             }
             DragState::ResizingCrop { current, .. } | DragState::MovingCrop { current, .. } => {
+                if current.w < 4.0 || current.h < 4.0 {
+                    return Some(canvas::Action::request_redraw().and_capture());
+                }
                 return Some(
                     canvas::Action::publish(Message::SetCrop(Some(current))).and_capture(),
                 );
