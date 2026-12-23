@@ -1130,6 +1130,20 @@ impl App {
             .into()
     }
 
+    fn record_options(&self, format: Format) -> Element<'_, Message> {
+        let quality = button(text(self.config.record_quality.label()).size(11.5))
+            .padding([5, 9])
+            .style(theme::subtle_button())
+            .on_press(Message::CycleRecordQuality);
+        let fps = (format == Format::Mp4).then(|| {
+            button(text(format!("{} fps", self.config.record_fps)).size(11.5))
+                .padding([5, 9])
+                .style(theme::subtle_button())
+                .on_press(Message::CycleRecordFps)
+        });
+        row![quality, fps].spacing(6).into()
+    }
+
     fn view_bottom_bar(&self) -> Element<'_, Message> {
         let left: Element<'_, Message> = if let Some(toast) = &self.toast {
             let color = if toast.is_error {
@@ -1194,24 +1208,31 @@ impl App {
 
         let (primary_label, primary_message) = self.primary_action();
         let mut right = row![].spacing(6).align_y(Alignment::Center);
-        if self.doc.crop.is_some() {
-            if self.can_record() && self.record.is_none() {
-                for (label, key, format) in [
-                    ("Record", "Ctrl+R", Format::Mp4),
-                    ("GIF", "Ctrl+G", Format::Gif),
-                ] {
-                    right = right.push(
-                        button(
-                            row![text(label).size(11.5), kbd(key)]
-                                .spacing(6)
-                                .align_y(Alignment::Center),
-                        )
-                        .padding([5, 9])
-                        .style(theme::subtle_button())
-                        .on_press(Message::Record(format)),
-                    );
-                }
+        if self.can_record() && self.record.is_none() {
+            let record_label = if self.doc.crop.is_some() {
+                "Record"
+            } else {
+                "Record full"
+            };
+            right = right.push(self.record_options(Format::Mp4));
+            for (label, key, format) in [
+                (record_label, "Ctrl+R", Format::Mp4),
+                ("GIF", "Ctrl+G", Format::Gif),
+            ] {
+                right = right.push(
+                    button(
+                        row![text(label).size(11.5), kbd(key)]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([5, 9])
+                    .style(theme::subtle_button())
+                    .on_press(Message::Record(format)),
+                );
             }
+            right = right.push(v_divider());
+        }
+        if self.doc.crop.is_some() {
             right = right.push(
                 button(
                     row![
@@ -1292,21 +1313,8 @@ impl App {
             );
         }
 
-        if self.record.is_some() {
-            right = right.push(
-                button(text(self.config.record_quality.label()).size(11.5))
-                    .padding([5, 9])
-                    .style(theme::subtle_button())
-                    .on_press(Message::CycleRecordQuality),
-            );
-            if self.record == Some(Format::Mp4) {
-                right = right.push(
-                    button(text(format!("{} fps", self.config.record_fps)).size(11.5))
-                        .padding([5, 9])
-                        .style(theme::subtle_button())
-                        .on_press(Message::CycleRecordFps),
-                );
-            }
+        if let Some(format) = self.record {
+            right = right.push(self.record_options(format));
         }
 
         right = right.push(

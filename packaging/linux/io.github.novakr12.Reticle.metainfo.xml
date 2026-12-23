@@ -24,6 +24,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.5" date="2026-12-23">
+      <description>
+        <p>Record the full screen or a selection straight from the normal bar, with the quality and frame rate buttons next to it.</p>
+      </description>
+    </release>
     <release version="0.1.4" date="2026-12-23">
       <description>
         <ul>

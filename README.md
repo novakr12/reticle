@@ -44,7 +44,7 @@ Run `reticle --help` for all CLI flags (`--region`, `--full`, `--copy`, `--save 
 
 Recording needs GStreamer (`gst-launch-1.0`) with its PipeWire plugin and an H.264 encoder (`nvh264enc`, `x264enc` or `openh264enc`, tried in that order). GIFs also need `ffmpeg`. Recordings are saved in the screenshots folder. Click the notification to open it.
 
-The two buttons in the `reticle --record` overlay let you pick the quality (Low, Medium, High) and the frame rate (30, 60 or 120 fps) before starting. Your choice is remembered and is also used by `Ctrl+R`, `Ctrl+G` and `--full`. They are saved as `record_quality` (`"low"`, `"medium"`, `"high"`) and `record_fps` in `~/.config/reticle/config.json`. For GIFs, the quality also sets the size and frame rate.
+Two buttons on the bottom bar let you pick the quality (Low, Medium, High) and the frame rate (30, 60 or 120 fps) before starting. Click to switch; your choice is remembered and is also used by `--full`. They are saved as `record_quality` (`"low"`, `"medium"`, `"high"`) and `record_fps` in `~/.config/reticle/config.json`. For GIFs, the quality also sets the size and frame rate.
 
 ## Command after saving
 
@@ -64,7 +64,7 @@ Set `after_save` in `~/.config/reticle/config.json`. It runs after every saved s
 | `Shift` (while dragging) | Square crop/rect or 45° angle snap |
 | `G` | Toggle rounded frame, padding & drop shadow |
 | `O` / `Ctrl+O` | Extract text with offline OCR to clipboard |
-| `Ctrl+R` / `Ctrl+G` | Record the selection as MP4 / GIF (Linux) |
+| `Ctrl+R` / `Ctrl+G` | Record the selection, or the full screen if nothing is selected, as MP4 / GIF (Linux) |
 | `Ctrl+P` | Pin crop as floating always-on-top preview |
 | `X` | Copy hovered pixel `#HEX` color |
 | `Ctrl+A` / `Arrow` / `Shift+Arrow` | Select full screen / nudge crop 1px or 10px |
