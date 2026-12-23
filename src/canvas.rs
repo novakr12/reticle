@@ -7,6 +7,7 @@ use iced::widget::canvas::{self, Event, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Point as IcedPoint, Rectangle, Renderer, Size, Theme};
 use reticle_core::annotations::{Annotation, AnnotationKind, Document, ToolKind};
 use reticle_core::detect::{DetectedBox, SnapMap};
+use reticle_core::shapes::{Outline, Shape, annotation_shapes};
 use reticle_core::{ColorRgba, Point, Rect, RgbaFrame};
 use std::sync::Arc;
 
@@ -206,6 +207,73 @@ pub struct ReticleCanvas<'a> {
 }
 
 impl ReticleCanvas<'_> {
+    fn dragged_shape(&self, start: Point, current: Point) -> Option<AnnotationKind> {
+        let area = Rect::from_points(start, current)
+            .clamp_to(self.base_frame.width, self.base_frame.height);
+        Some(match self.active_tool {
+            ToolKind::Arrow => AnnotationKind::Arrow {
+                start,
+                end: current,
+            },
+            ToolKind::Rect => AnnotationKind::Rect {
+                rect: Rect::from_points(start, current),
+            },
+            ToolKind::Highlight => AnnotationKind::Highlight {
+                start,
+                end: current,
+            },
+            ToolKind::Pixelate => AnnotationKind::Pixelate {
+                rect: area,
+                block_size: (self.stroke_width * 2.5).round().max(8.0) as u32,
+            },
+            ToolKind::Blur => AnnotationKind::Blur {
+                rect: area,
+                radius: (self.stroke_width * 2.2).round().max(6.0) as u32,
+            },
+            ToolKind::Censor => AnnotationKind::Censor { rect: area },
+            _ => return None,
+        })
+    }
+
+    fn draw_active_preview(
+        &self,
+        frame: &mut Frame,
+        tf: ViewportTransform,
+        drag: Option<&DragState>,
+    ) {
+        let kind = match drag {
+            Some(DragState::DrawingShape { start, current }) => {
+                self.dragged_shape(*start, *current)
+            }
+            Some(DragState::DrawingFreehand { points }) if points.len() >= 2 => {
+                Some(AnnotationKind::Freehand {
+                    points: points.clone(),
+                })
+            }
+            _ => None,
+        };
+        match kind {
+            Some(
+                AnnotationKind::Pixelate { rect, .. }
+                | AnnotationKind::Blur { rect, .. }
+                | AnnotationKind::Censor { rect },
+            ) => draw_privacy_preview(frame, tf, rect, self.active_tool),
+            Some(kind) => draw_shapes(
+                frame,
+                tf,
+                &annotation_shapes(
+                    &kind,
+                    self.active_color,
+                    self.stroke_width,
+                    screen_text_width,
+                ),
+                0.0,
+                0.0,
+            ),
+            None => {}
+        }
+    }
+
     fn refresh_hover_cache(&self, state: &mut CanvasState, img_pt: Point) {
         if !self.snap_enabled || state.alt_down {
             state.cached_hover_boxes.clear();
@@ -256,17 +324,11 @@ impl ReticleCanvas<'_> {
             None
         }
     }
-}
 
-impl canvas::Program<Message> for ReticleCanvas<'_> {
-    type State = CanvasState;
-
-    fn update(
+    fn track_modifiers(
         &self,
-        state: &mut Self::State,
+        state: &mut CanvasState,
         event: &Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
         // Keep Shift / Alt modifier states synced for constraints and snap bypass.
         match event {
@@ -298,7 +360,14 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
             }
             _ => {}
         }
+        None
+    }
 
+    fn copy_hovered_color(
+        &self,
+        state: &CanvasState,
+        event: &Event,
+    ) -> Option<canvas::Action<Message>> {
         // Copy hovered pixel hex directly from local canvas state on `X`.
         if let Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Character(c),
@@ -317,401 +386,426 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                 return Some(canvas::Action::publish(Message::CopyHexValue(hex)).and_capture());
             }
         }
+        None
+    }
+
+    fn on_wheel(
+        &self,
+        state: &mut CanvasState,
+        delta: &mouse::ScrollDelta,
+        img_pt: Point,
+    ) -> Option<canvas::Action<Message>> {
+        let snap_active = self.snap_enabled && !state.alt_down;
+        if self.doc.crop.is_none() && state.drag.is_none() && snap_active {
+            self.refresh_hover_cache(state, img_pt);
+            let len = state.cached_hover_boxes.len();
+            if len > 1 {
+                let y = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => *y,
+                    mouse::ScrollDelta::Pixels { y, .. } => *y / 24.0,
+                };
+                if y > 0.0 {
+                    state.hover_depth = (state.hover_depth + 1).min(len - 1);
+                    state.last_hover_box = Some(state.cached_hover_boxes[state.hover_depth].rect);
+                    return Some(
+                        self.sync_hover_report(state)
+                            .unwrap_or_else(canvas::Action::request_redraw)
+                            .and_capture(),
+                    );
+                } else if y < 0.0 {
+                    state.hover_depth = state.hover_depth.saturating_sub(1);
+                    state.last_hover_box = Some(state.cached_hover_boxes[state.hover_depth].rect);
+                    return Some(
+                        self.sync_hover_report(state)
+                            .unwrap_or_else(canvas::Action::request_redraw)
+                            .and_capture(),
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    fn on_cursor_moved(
+        &self,
+        state: &mut CanvasState,
+        img_pt: Point,
+        snap_thresh: f32,
+    ) -> Option<canvas::Action<Message>> {
+        state.last_hover_img = Some(img_pt);
+
+        if let Some(action) = self.continue_drag(state, img_pt, snap_thresh) {
+            return Some(action);
+        }
+
+        // Only redraw on hover when the loupe / box preview is visible.
+        if self.doc.crop.is_none() {
+            self.refresh_hover_cache(state, img_pt);
+            return Some(
+                self.sync_hover_report(state)
+                    .unwrap_or_else(canvas::Action::request_redraw),
+            );
+        }
+        None
+    }
+
+    fn continue_drag(
+        &self,
+        state: &mut CanvasState,
+        img_pt: Point,
+        snap_thresh: f32,
+    ) -> Option<canvas::Action<Message>> {
+        let snap_active = self.snap_enabled && !state.alt_down;
+        if let Some(drag) = state.drag.as_mut() {
+            match drag {
+                DragState::SelectingCrop {
+                    start,
+                    current,
+                    snap_guides,
+                    ..
+                } => {
+                    if state.shift_down {
+                        *current = clamp_point(
+                            constrain_square(*start, img_pt),
+                            self.base_frame.width,
+                            self.base_frame.height,
+                        );
+                        *snap_guides = (None, None);
+                    } else if snap_active && start.distance_to(img_pt) >= 5.0 {
+                        let sx = self.snap_map.snap_x(img_pt.x, snap_thresh);
+                        let sy = self.snap_map.snap_y(img_pt.y, snap_thresh);
+                        *current = Point::new(sx.unwrap_or(img_pt.x), sy.unwrap_or(img_pt.y));
+                        *snap_guides = (sx, sy);
+                    } else {
+                        *current = img_pt;
+                        *snap_guides = (None, None);
+                    }
+                }
+                DragState::DrawingShape { start, current } => {
+                    *current = if state.shift_down {
+                        let raw = match self.active_tool {
+                            ToolKind::Rect => constrain_square(*start, img_pt),
+                            ToolKind::Arrow | ToolKind::Highlight => {
+                                constrain_angle_45(*start, img_pt)
+                            }
+                            _ => img_pt,
+                        };
+                        clamp_point(raw, self.base_frame.width, self.base_frame.height)
+                    } else {
+                        img_pt
+                    };
+                }
+                DragState::ResizingCrop {
+                    handle,
+                    orig,
+                    current,
+                    snap_guides,
+                } => {
+                    let (pt, guides) = self.snap_resize(*handle, img_pt, snap_active, snap_thresh);
+                    *current =
+                        handle.apply_drag(*orig, pt, self.base_frame.width, self.base_frame.height);
+                    *snap_guides = guides;
+                }
+                DragState::MovingCrop {
+                    start,
+                    orig,
+                    current,
+                } => {
+                    let dx = img_pt.x - start.x;
+                    let dy = img_pt.y - start.y;
+                    let max_x = (self.base_frame.width as f32 - orig.w).max(0.0);
+                    let max_y = (self.base_frame.height as f32 - orig.h).max(0.0);
+                    *current = Rect::new(
+                        (orig.x + dx).clamp(0.0, max_x),
+                        (orig.y + dy).clamp(0.0, max_y),
+                        orig.w,
+                        orig.h,
+                    );
+                }
+                DragState::MovingAnnotation {
+                    start,
+                    current_dx,
+                    current_dy,
+                    ..
+                } => {
+                    *current_dx = img_pt.x - start.x;
+                    *current_dy = img_pt.y - start.y;
+                }
+                DragState::DrawingFreehand { points } => {
+                    if points.last().is_none_or(|p| p.distance_to(img_pt) >= 2.0) {
+                        points.push(img_pt);
+                    }
+                }
+            }
+            return Some(canvas::Action::request_redraw().and_capture());
+        }
+        None
+    }
+
+    fn snap_resize(
+        &self,
+        handle: ResizeHandle,
+        img_pt: Point,
+        snap_active: bool,
+        snap_thresh: f32,
+    ) -> (Point, (Option<f32>, Option<f32>)) {
+        if snap_active {
+            let snap_x_edge = matches!(
+                handle,
+                ResizeHandle::Left
+                    | ResizeHandle::TopLeft
+                    | ResizeHandle::BottomLeft
+                    | ResizeHandle::Right
+                    | ResizeHandle::TopRight
+                    | ResizeHandle::BottomRight
+            );
+            let snap_y_edge = matches!(
+                handle,
+                ResizeHandle::Top
+                    | ResizeHandle::TopLeft
+                    | ResizeHandle::TopRight
+                    | ResizeHandle::Bottom
+                    | ResizeHandle::BottomLeft
+                    | ResizeHandle::BottomRight
+            );
+            let sx = snap_x_edge
+                .then(|| self.snap_map.snap_x(img_pt.x, snap_thresh))
+                .flatten();
+            let sy = snap_y_edge
+                .then(|| self.snap_map.snap_y(img_pt.y, snap_thresh))
+                .flatten();
+            (
+                Point::new(sx.unwrap_or(img_pt.x), sy.unwrap_or(img_pt.y)),
+                (sx, sy),
+            )
+        } else {
+            (img_pt, (None, None))
+        }
+    }
+
+    fn on_right_press(&self, state: &mut CanvasState) -> Option<canvas::Action<Message>> {
+        if state.drag.take().is_some() {
+            return Some(canvas::Action::request_redraw().and_capture());
+        }
+        if self.selected_annotation.is_some() {
+            return Some(canvas::Action::publish(Message::SelectAnnotation(None)).and_capture());
+        }
+        if self.doc.crop.is_some() {
+            if self.active_tool != ToolKind::Select {
+                return Some(
+                    canvas::Action::publish(Message::SelectTool(ToolKind::Select)).and_capture(),
+                );
+            }
+            return Some(canvas::Action::publish(Message::SetCrop(None)).and_capture());
+        }
+        None
+    }
+
+    fn on_left_press(
+        &self,
+        state: &mut CanvasState,
+        tf: ViewportTransform,
+        cursor_pos: IcedPoint,
+        img_pt: Point,
+    ) -> Option<canvas::Action<Message>> {
+        if self.pending_text_pos.is_some() {
+            return None;
+        }
+        let Some(crop) = self.doc.crop else {
+            self.refresh_hover_cache(state, img_pt);
+            let snap_candidate = self
+                .hovered_box_from_slice(state, &state.cached_hover_boxes)
+                .map(|(_, _, b)| b.rect);
+            state.drag = Some(DragState::SelectingCrop {
+                start: img_pt,
+                current: img_pt,
+                snap_candidate,
+                snap_guides: (None, None),
+            });
+            return Some(canvas::Action::request_redraw().and_capture());
+        };
+
+        if let Some(handle) = hit_test_handle(tf, crop, cursor_pos)
+            && self.active_tool == ToolKind::Select
+        {
+            state.drag = Some(DragState::ResizingCrop {
+                handle,
+                orig: crop,
+                current: crop,
+                snap_guides: (None, None),
+            });
+            return Some(canvas::Action::request_redraw().and_capture());
+        }
+
+        match self.active_tool {
+            ToolKind::Select => {
+                if let Some(id) = self.doc.hit_test_topmost(img_pt, 6.0 / tf.scale) {
+                    state.drag = Some(DragState::MovingAnnotation {
+                        id,
+                        start: img_pt,
+                        current_dx: 0.0,
+                        current_dy: 0.0,
+                    });
+                    return Some(
+                        canvas::Action::publish(Message::SelectAnnotation(Some(id))).and_capture(),
+                    );
+                }
+                if crop.contains(img_pt) {
+                    state.drag = Some(DragState::MovingCrop {
+                        start: img_pt,
+                        orig: crop,
+                        current: crop,
+                    });
+                    return Some(
+                        canvas::Action::publish(Message::SelectAnnotation(None)).and_capture(),
+                    );
+                }
+                state.drag = Some(DragState::SelectingCrop {
+                    start: img_pt,
+                    current: img_pt,
+                    snap_candidate: None,
+                    snap_guides: (None, None),
+                });
+                Some(canvas::Action::publish(Message::SelectAnnotation(None)).and_capture())
+            }
+            ToolKind::Callout => {
+                let number = self.doc.next_callout_number();
+                let kind = AnnotationKind::Callout {
+                    center: img_pt,
+                    number,
+                };
+                Some(canvas::Action::publish(Message::AddAnnotation(kind)).and_capture())
+            }
+            ToolKind::Text => {
+                Some(canvas::Action::publish(Message::BeginTextInput(img_pt)).and_capture())
+            }
+            ToolKind::Freehand => {
+                state.drag = Some(DragState::DrawingFreehand {
+                    points: vec![img_pt],
+                });
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            ToolKind::Arrow
+            | ToolKind::Rect
+            | ToolKind::Highlight
+            | ToolKind::Pixelate
+            | ToolKind::Blur
+            | ToolKind::Censor => {
+                state.drag = Some(DragState::DrawingShape {
+                    start: img_pt,
+                    current: img_pt,
+                });
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+        }
+    }
+
+    fn on_left_release(&self, state: &mut CanvasState) -> Option<canvas::Action<Message>> {
+        let drag = state.drag.take()?;
+        match drag {
+            DragState::SelectingCrop {
+                start,
+                current,
+                snap_candidate,
+                ..
+            } => {
+                if start.distance_to(current) < 5.0
+                    && let Some(box_rect) = snap_candidate
+                {
+                    return Some(
+                        canvas::Action::publish(Message::SetCrop(Some(box_rect))).and_capture(),
+                    );
+                }
+                let rect = Rect::from_points(start, current)
+                    .clamp_to(self.base_frame.width, self.base_frame.height);
+                if rect.w >= 4.0 && rect.h >= 4.0 {
+                    return Some(
+                        canvas::Action::publish(Message::SetCrop(Some(rect))).and_capture(),
+                    );
+                }
+                return Some(canvas::Action::request_redraw().and_capture());
+            }
+            DragState::ResizingCrop { current, .. } | DragState::MovingCrop { current, .. } => {
+                return Some(
+                    canvas::Action::publish(Message::SetCrop(Some(current))).and_capture(),
+                );
+            }
+            DragState::MovingAnnotation {
+                id,
+                current_dx,
+                current_dy,
+                ..
+            } => {
+                if current_dx.abs() > 0.5 || current_dy.abs() > 0.5 {
+                    return Some(
+                        canvas::Action::publish(Message::TranslateAnnotation {
+                            id,
+                            dx: current_dx,
+                            dy: current_dy,
+                        })
+                        .and_capture(),
+                    );
+                }
+                return Some(canvas::Action::request_redraw().and_capture());
+            }
+            DragState::DrawingShape { start, current } => {
+                if start.distance_to(current) < 4.0 {
+                    return Some(canvas::Action::request_redraw().and_capture());
+                }
+                let Some(kind) = self.dragged_shape(start, current) else {
+                    return Some(canvas::Action::request_redraw().and_capture());
+                };
+                return Some(canvas::Action::publish(Message::AddAnnotation(kind)).and_capture());
+            }
+            DragState::DrawingFreehand { points } => {
+                if !points.is_empty() {
+                    return Some(
+                        canvas::Action::publish(Message::AddAnnotation(AnnotationKind::Freehand {
+                            points,
+                        }))
+                        .and_capture(),
+                    );
+                }
+            }
+        }
+        None
+    }
+}
+
+impl canvas::Program<Message> for ReticleCanvas<'_> {
+    type State = CanvasState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        if let Some(action) = self
+            .track_modifiers(state, event)
+            .or_else(|| self.copy_hovered_color(state, event))
+        {
+            return Some(action);
+        }
 
         let tf =
             ViewportTransform::fit(bounds.size(), self.base_frame.width, self.base_frame.height);
         let cursor_pos = cursor.position_in(bounds)?;
         let img_pt = tf.to_image(cursor_pos);
-        let snap_active = self.snap_enabled && !state.alt_down;
-        let snap_thresh = 8.0 / tf.scale;
-
+        let Event::Mouse(event) = event else {
+            return None;
+        };
         match event {
-            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                if self.doc.crop.is_none() && state.drag.is_none() && snap_active {
-                    self.refresh_hover_cache(state, img_pt);
-                    let len = state.cached_hover_boxes.len();
-                    if len > 1 {
-                        let y = match delta {
-                            mouse::ScrollDelta::Lines { y, .. } => *y,
-                            mouse::ScrollDelta::Pixels { y, .. } => *y / 24.0,
-                        };
-                        if y > 0.0 {
-                            state.hover_depth = (state.hover_depth + 1).min(len - 1);
-                            state.last_hover_box =
-                                Some(state.cached_hover_boxes[state.hover_depth].rect);
-                            return Some(
-                                self.sync_hover_report(state)
-                                    .unwrap_or_else(canvas::Action::request_redraw)
-                                    .and_capture(),
-                            );
-                        } else if y < 0.0 {
-                            state.hover_depth = state.hover_depth.saturating_sub(1);
-                            state.last_hover_box =
-                                Some(state.cached_hover_boxes[state.hover_depth].rect);
-                            return Some(
-                                self.sync_hover_report(state)
-                                    .unwrap_or_else(canvas::Action::request_redraw)
-                                    .and_capture(),
-                            );
-                        }
-                    }
-                }
-                return None;
+            mouse::Event::WheelScrolled { delta } => self.on_wheel(state, delta, img_pt),
+            mouse::Event::CursorMoved { .. } => self.on_cursor_moved(state, img_pt, 8.0 / tf.scale),
+            mouse::Event::ButtonPressed(mouse::Button::Right) => self.on_right_press(state),
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                self.on_left_press(state, tf, cursor_pos, img_pt)
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                state.last_hover_img = Some(img_pt);
-
-                if let Some(drag) = state.drag.as_mut() {
-                    match drag {
-                        DragState::SelectingCrop {
-                            start,
-                            current,
-                            snap_guides,
-                            ..
-                        } => {
-                            if state.shift_down {
-                                *current = clamp_point(
-                                    constrain_square(*start, img_pt),
-                                    self.base_frame.width,
-                                    self.base_frame.height,
-                                );
-                                *snap_guides = (None, None);
-                            } else if snap_active && start.distance_to(img_pt) >= 5.0 {
-                                let sx = self.snap_map.snap_x(img_pt.x, snap_thresh);
-                                let sy = self.snap_map.snap_y(img_pt.y, snap_thresh);
-                                *current =
-                                    Point::new(sx.unwrap_or(img_pt.x), sy.unwrap_or(img_pt.y));
-                                *snap_guides = (sx, sy);
-                            } else {
-                                *current = img_pt;
-                                *snap_guides = (None, None);
-                            }
-                        }
-                        DragState::DrawingShape { start, current } => {
-                            *current = if state.shift_down {
-                                let raw = match self.active_tool {
-                                    ToolKind::Rect => constrain_square(*start, img_pt),
-                                    ToolKind::Arrow | ToolKind::Highlight => {
-                                        constrain_angle_45(*start, img_pt)
-                                    }
-                                    _ => img_pt,
-                                };
-                                clamp_point(raw, self.base_frame.width, self.base_frame.height)
-                            } else {
-                                img_pt
-                            };
-                        }
-                        DragState::ResizingCrop {
-                            handle,
-                            orig,
-                            current,
-                            snap_guides,
-                        } => {
-                            let (pt, guides) = if snap_active {
-                                let snap_x_edge = matches!(
-                                    handle,
-                                    ResizeHandle::Left
-                                        | ResizeHandle::TopLeft
-                                        | ResizeHandle::BottomLeft
-                                        | ResizeHandle::Right
-                                        | ResizeHandle::TopRight
-                                        | ResizeHandle::BottomRight
-                                );
-                                let snap_y_edge = matches!(
-                                    handle,
-                                    ResizeHandle::Top
-                                        | ResizeHandle::TopLeft
-                                        | ResizeHandle::TopRight
-                                        | ResizeHandle::Bottom
-                                        | ResizeHandle::BottomLeft
-                                        | ResizeHandle::BottomRight
-                                );
-                                let sx = snap_x_edge
-                                    .then(|| self.snap_map.snap_x(img_pt.x, snap_thresh))
-                                    .flatten();
-                                let sy = snap_y_edge
-                                    .then(|| self.snap_map.snap_y(img_pt.y, snap_thresh))
-                                    .flatten();
-                                (
-                                    Point::new(sx.unwrap_or(img_pt.x), sy.unwrap_or(img_pt.y)),
-                                    (sx, sy),
-                                )
-                            } else {
-                                (img_pt, (None, None))
-                            };
-                            *current = handle.apply_drag(
-                                *orig,
-                                pt,
-                                self.base_frame.width,
-                                self.base_frame.height,
-                            );
-                            *snap_guides = guides;
-                        }
-                        DragState::MovingCrop {
-                            start,
-                            orig,
-                            current,
-                        } => {
-                            let dx = img_pt.x - start.x;
-                            let dy = img_pt.y - start.y;
-                            let max_x = (self.base_frame.width as f32 - orig.w).max(0.0);
-                            let max_y = (self.base_frame.height as f32 - orig.h).max(0.0);
-                            *current = Rect::new(
-                                (orig.x + dx).clamp(0.0, max_x),
-                                (orig.y + dy).clamp(0.0, max_y),
-                                orig.w,
-                                orig.h,
-                            );
-                        }
-                        DragState::MovingAnnotation {
-                            start,
-                            current_dx,
-                            current_dy,
-                            ..
-                        } => {
-                            *current_dx = img_pt.x - start.x;
-                            *current_dy = img_pt.y - start.y;
-                        }
-                        DragState::DrawingFreehand { points } => {
-                            if points.last().is_none_or(|p| p.distance_to(img_pt) >= 2.0) {
-                                points.push(img_pt);
-                            }
-                        }
-                    }
-                    return Some(canvas::Action::request_redraw().and_capture());
-                }
-
-                // Only redraw on hover when the loupe / box preview is visible.
-                if self.doc.crop.is_none() {
-                    self.refresh_hover_cache(state, img_pt);
-                    return Some(
-                        self.sync_hover_report(state)
-                            .unwrap_or_else(canvas::Action::request_redraw),
-                    );
-                }
-                return None;
-            }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
-                if state.drag.take().is_some() {
-                    return Some(canvas::Action::request_redraw().and_capture());
-                }
-                if self.selected_annotation.is_some() {
-                    return Some(
-                        canvas::Action::publish(Message::SelectAnnotation(None)).and_capture(),
-                    );
-                }
-                if self.doc.crop.is_some() {
-                    if self.active_tool != ToolKind::Select {
-                        return Some(
-                            canvas::Action::publish(Message::SelectTool(ToolKind::Select))
-                                .and_capture(),
-                        );
-                    }
-                    return Some(canvas::Action::publish(Message::SetCrop(None)).and_capture());
-                }
-                return None;
-            }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if self.pending_text_pos.is_some() {
-                    return None;
-                }
-                let Some(crop) = self.doc.crop else {
-                    self.refresh_hover_cache(state, img_pt);
-                    let snap_candidate = self
-                        .hovered_box_from_slice(state, &state.cached_hover_boxes)
-                        .map(|(_, _, b)| b.rect);
-                    state.drag = Some(DragState::SelectingCrop {
-                        start: img_pt,
-                        current: img_pt,
-                        snap_candidate,
-                        snap_guides: (None, None),
-                    });
-                    return Some(canvas::Action::request_redraw().and_capture());
-                };
-
-                if let Some(handle) = hit_test_handle(tf, crop, cursor_pos)
-                    && self.active_tool == ToolKind::Select
-                {
-                    state.drag = Some(DragState::ResizingCrop {
-                        handle,
-                        orig: crop,
-                        current: crop,
-                        snap_guides: (None, None),
-                    });
-                    return Some(canvas::Action::request_redraw().and_capture());
-                }
-
-                match self.active_tool {
-                    ToolKind::Select => {
-                        if let Some(id) = self.doc.hit_test_topmost(img_pt, 6.0 / tf.scale) {
-                            state.drag = Some(DragState::MovingAnnotation {
-                                id,
-                                start: img_pt,
-                                current_dx: 0.0,
-                                current_dy: 0.0,
-                            });
-                            return Some(
-                                canvas::Action::publish(Message::SelectAnnotation(Some(id)))
-                                    .and_capture(),
-                            );
-                        }
-                        if crop.contains(img_pt) {
-                            state.drag = Some(DragState::MovingCrop {
-                                start: img_pt,
-                                orig: crop,
-                                current: crop,
-                            });
-                            return Some(
-                                canvas::Action::publish(Message::SelectAnnotation(None))
-                                    .and_capture(),
-                            );
-                        }
-                        state.drag = Some(DragState::SelectingCrop {
-                            start: img_pt,
-                            current: img_pt,
-                            snap_candidate: None,
-                            snap_guides: (None, None),
-                        });
-                        return Some(
-                            canvas::Action::publish(Message::SelectAnnotation(None)).and_capture(),
-                        );
-                    }
-                    ToolKind::Callout => {
-                        let number = self.doc.next_callout_number();
-                        let kind = AnnotationKind::Callout {
-                            center: img_pt,
-                            number,
-                        };
-                        return Some(
-                            canvas::Action::publish(Message::AddAnnotation(kind)).and_capture(),
-                        );
-                    }
-                    ToolKind::Text => {
-                        return Some(
-                            canvas::Action::publish(Message::BeginTextInput(img_pt)).and_capture(),
-                        );
-                    }
-                    ToolKind::Freehand => {
-                        state.drag = Some(DragState::DrawingFreehand {
-                            points: vec![img_pt],
-                        });
-                        return Some(canvas::Action::request_redraw().and_capture());
-                    }
-                    ToolKind::Arrow
-                    | ToolKind::Rect
-                    | ToolKind::Highlight
-                    | ToolKind::Pixelate
-                    | ToolKind::Blur
-                    | ToolKind::Censor => {
-                        state.drag = Some(DragState::DrawingShape {
-                            start: img_pt,
-                            current: img_pt,
-                        });
-                        return Some(canvas::Action::request_redraw().and_capture());
-                    }
-                }
-            }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                let drag = state.drag.take()?;
-                match drag {
-                    DragState::SelectingCrop {
-                        start,
-                        current,
-                        snap_candidate,
-                        ..
-                    } => {
-                        if start.distance_to(current) < 5.0
-                            && let Some(box_rect) = snap_candidate
-                        {
-                            return Some(
-                                canvas::Action::publish(Message::SetCrop(Some(box_rect)))
-                                    .and_capture(),
-                            );
-                        }
-                        let rect = Rect::from_points(start, current)
-                            .clamp_to(self.base_frame.width, self.base_frame.height);
-                        if rect.w >= 4.0 && rect.h >= 4.0 {
-                            return Some(
-                                canvas::Action::publish(Message::SetCrop(Some(rect))).and_capture(),
-                            );
-                        }
-                        return Some(canvas::Action::request_redraw().and_capture());
-                    }
-                    DragState::ResizingCrop { current, .. }
-                    | DragState::MovingCrop { current, .. } => {
-                        return Some(
-                            canvas::Action::publish(Message::SetCrop(Some(current))).and_capture(),
-                        );
-                    }
-                    DragState::MovingAnnotation {
-                        id,
-                        current_dx,
-                        current_dy,
-                        ..
-                    } => {
-                        if current_dx.abs() > 0.5 || current_dy.abs() > 0.5 {
-                            return Some(
-                                canvas::Action::publish(Message::TranslateAnnotation {
-                                    id,
-                                    dx: current_dx,
-                                    dy: current_dy,
-                                })
-                                .and_capture(),
-                            );
-                        }
-                        return Some(canvas::Action::request_redraw().and_capture());
-                    }
-                    DragState::DrawingShape { start, current } => {
-                        if start.distance_to(current) < 4.0 {
-                            return Some(canvas::Action::request_redraw().and_capture());
-                        }
-                        let kind = match self.active_tool {
-                            ToolKind::Arrow => AnnotationKind::Arrow {
-                                start,
-                                end: current,
-                            },
-                            ToolKind::Rect => AnnotationKind::Rect {
-                                rect: Rect::from_points(start, current),
-                            },
-                            ToolKind::Highlight => AnnotationKind::Highlight {
-                                start,
-                                end: current,
-                            },
-                            ToolKind::Pixelate => AnnotationKind::Pixelate {
-                                rect: Rect::from_points(start, current)
-                                    .clamp_to(self.base_frame.width, self.base_frame.height),
-                                block_size: (self.stroke_width * 2.5).round().max(8.0) as u32,
-                            },
-                            ToolKind::Blur => AnnotationKind::Blur {
-                                rect: Rect::from_points(start, current)
-                                    .clamp_to(self.base_frame.width, self.base_frame.height),
-                                radius: (self.stroke_width * 2.2).round().max(6.0) as u32,
-                            },
-                            ToolKind::Censor => AnnotationKind::Censor {
-                                rect: Rect::from_points(start, current)
-                                    .clamp_to(self.base_frame.width, self.base_frame.height),
-                            },
-                            _ => return Some(canvas::Action::request_redraw().and_capture()),
-                        };
-                        return Some(
-                            canvas::Action::publish(Message::AddAnnotation(kind)).and_capture(),
-                        );
-                    }
-                    DragState::DrawingFreehand { points } => {
-                        if !points.is_empty() {
-                            return Some(
-                                canvas::Action::publish(Message::AddAnnotation(
-                                    AnnotationKind::Freehand { points },
-                                ))
-                                .and_capture(),
-                            );
-                        }
-                    }
-                }
-            }
-            _ => {}
+            mouse::Event::ButtonReleased(mouse::Button::Left) => self.on_left_release(state),
+            _ => None,
         }
-        None
     }
 
     fn draw(
@@ -769,16 +863,7 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                         self.selected_annotation == Some(ann.id),
                     );
                 }
-                if let Some(drag) = &state.drag {
-                    draw_active_preview(
-                        f,
-                        tf,
-                        drag,
-                        self.active_tool,
-                        self.active_color,
-                        self.stroke_width,
-                    );
-                }
+                self.draw_active_preview(f, tf, state.drag.as_ref());
             });
 
             let is_dragging_crop = matches!(
@@ -1203,9 +1288,6 @@ fn draw_canvas_annotation(
     dy: f32,
     selected: bool,
 ) {
-    let shift = |p: Point| tf.to_screen(Point::new(p.x + dx, p.y + dy));
-    let color = theme::to_iced_color(ann.color);
-    let stroke_w = (ann.stroke * tf.scale).max(1.0);
     match &ann.kind {
         AnnotationKind::Pixelate { rect, .. }
         | AnnotationKind::Blur { rect, .. }
@@ -1233,111 +1315,13 @@ fn draw_canvas_annotation(
                 );
             }
         }
-        AnnotationKind::Arrow { start, end } => {
-            draw_arrow(frame, shift(*start), shift(*end), color, stroke_w);
-        }
-        AnnotationKind::Rect { rect } => {
-            let sr = tf.to_screen_rect(rect.translate(dx, dy));
-            let p = Path::rounded_rectangle(
-                IcedPoint::new(sr.x, sr.y),
-                Size::new(sr.width, sr.height),
-                (4.0 * tf.scale).into(),
-            );
-            frame.stroke(
-                &p,
-                Stroke::default()
-                    .with_color(color)
-                    .with_width(stroke_w)
-                    .with_line_join(canvas::LineJoin::Round),
-            );
-        }
-        AnnotationKind::Highlight { start, end } => {
-            let p = Path::line(shift(*start), shift(*end));
-            frame.stroke(
-                &p,
-                Stroke::default()
-                    .with_color(Color::from_rgba8(
-                        ann.color.r,
-                        ann.color.g,
-                        ann.color.b,
-                        0.38,
-                    ))
-                    .with_width((stroke_w * 4.2).max(12.0))
-                    .with_line_cap(canvas::LineCap::Round),
-            );
-        }
-        AnnotationKind::Freehand { points } => {
-            if points.is_empty() {
-                return;
-            }
-            if points.len() == 1 {
-                frame.fill(
-                    &Path::circle(shift(points[0]), (stroke_w * 0.5).max(1.5)),
-                    color,
-                );
-            } else {
-                let path = Path::new(|pb| {
-                    pb.move_to(shift(points[0]));
-                    for pt in points.iter().skip(1) {
-                        pb.line_to(shift(*pt));
-                    }
-                });
-                frame.stroke(
-                    &path,
-                    Stroke::default()
-                        .with_color(color)
-                        .with_width(stroke_w)
-                        .with_line_cap(canvas::LineCap::Round)
-                        .with_line_join(canvas::LineJoin::Round),
-                );
-            }
-        }
-        AnnotationKind::Callout { center, number } => {
-            let sp = shift(*center);
-            let r = (ann.stroke * 2.4 + 10.0).max(15.0) * tf.scale;
-            let circle = Path::circle(sp, r);
-            frame.fill(&circle, color);
-            frame.stroke(
-                &circle,
-                Stroke::default().with_color(Color::WHITE).with_width(2.0),
-            );
-            let fs = r * 1.1;
-            frame.fill_text(Text {
-                content: number.to_string(),
-                position: sp,
-                color: Color::WHITE,
-                size: fs.into(),
-                align_x: iced::alignment::Horizontal::Center.into(),
-                align_y: iced::alignment::Vertical::Center,
-                ..Text::default()
-            });
-        }
-        AnnotationKind::Text {
-            pos,
-            content,
-            font_size,
-        } => {
-            if content.trim().is_empty() {
-                return;
-            }
-            let sp = shift(*pos);
-            let fs = (*font_size * tf.scale).max(10.0);
-            let pad_x = 9.0 * tf.scale;
-            let pad_y = 6.0 * tf.scale;
-            let est_w = (content.chars().count() as f32 * fs * 0.58 + pad_x * 2.0).max(32.0);
-            let est_h = fs * 1.25 + pad_y * 2.0;
-            let pill =
-                Path::rounded_rectangle(sp, Size::new(est_w, est_h), (7.0 * tf.scale).into());
-            frame.fill(&pill, Color::from_rgba8(0x0F, 0x10, 0x14, 0.88));
-            frame.stroke(&pill, Stroke::default().with_color(color).with_width(1.5));
-            frame.fill_text(Text {
-                content: content.clone(),
-                position: IcedPoint::new(sp.x + pad_x, sp.y + pad_y),
-                color: Color::WHITE,
-                size: fs.into(),
-                ..Text::default()
-            });
-        }
+        _ => draw_shapes(
+            frame,
+            tf,
+            &annotation_shapes(&ann.kind, ann.color, ann.stroke, screen_text_width),
+            dx,
+            dy,
+        ),
     }
 
     if selected && !ann.kind.hides_pixels() {
@@ -1357,126 +1341,86 @@ fn draw_canvas_annotation(
     }
 }
 
-fn draw_active_preview(
-    frame: &mut Frame,
-    tf: ViewportTransform,
-    drag: &DragState,
-    tool: ToolKind,
-    color_rgba: ColorRgba,
-    stroke: f32,
-) {
-    let color = theme::to_iced_color(color_rgba);
-    let stroke_w = (stroke * tf.scale).max(1.0);
-    match drag {
-        DragState::DrawingShape { start, current } => match tool {
-            ToolKind::Arrow => {
-                draw_arrow(
-                    frame,
-                    tf.to_screen(*start),
-                    tf.to_screen(*current),
-                    color,
-                    stroke_w,
-                );
-            }
-            ToolKind::Rect => {
-                let sr = tf.to_screen_rect(Rect::from_points(*start, *current));
-                frame.stroke_rectangle(
-                    IcedPoint::new(sr.x, sr.y),
-                    Size::new(sr.width, sr.height),
-                    Stroke::default().with_color(color).with_width(stroke_w),
-                );
-            }
-            ToolKind::Highlight => {
-                let p = Path::line(tf.to_screen(*start), tf.to_screen(*current));
-                frame.stroke(
-                    &p,
-                    Stroke::default()
-                        .with_color(Color::from_rgba8(
-                            color_rgba.r,
-                            color_rgba.g,
-                            color_rgba.b,
-                            0.38,
-                        ))
-                        .with_width((stroke_w * 4.2).max(12.0))
-                        .with_line_cap(canvas::LineCap::Round),
-                );
-            }
-            ToolKind::Pixelate | ToolKind::Blur | ToolKind::Censor => {
-                let sr = tf.to_screen_rect(Rect::from_points(*start, *current));
-                let fill = if tool == ToolKind::Censor {
-                    Color::BLACK
+fn draw_privacy_preview(frame: &mut Frame, tf: ViewportTransform, rect: Rect, tool: ToolKind) {
+    let sr = tf.to_screen_rect(rect);
+    let fill = if tool == ToolKind::Censor {
+        Color::BLACK
+    } else {
+        Color::from_rgba8(255, 255, 255, 0.16)
+    };
+    frame.fill_rectangle(sr.position(), sr.size(), fill);
+    frame.stroke_rectangle(
+        sr.position(),
+        sr.size(),
+        Stroke::default()
+            .with_color(Color::from_rgba8(255, 255, 255, 0.85))
+            .with_width(1.2),
+    );
+}
+
+fn draw_shapes(frame: &mut Frame, tf: ViewportTransform, shapes: &[Shape], dx: f32, dy: f32) {
+    let place = |p: Point| tf.to_screen(Point::new(p.x + dx, p.y + dy));
+    let trace = |outline: &Outline| match outline {
+        Outline::Line(points) | Outline::Polygon(points) => Path::new(|pb| {
+            for (i, point) in points.iter().enumerate() {
+                if i == 0 {
+                    pb.move_to(place(*point));
                 } else {
-                    Color::from_rgba8(255, 255, 255, 0.16)
-                };
-                frame.fill_rectangle(
-                    IcedPoint::new(sr.x, sr.y),
-                    Size::new(sr.width, sr.height),
-                    fill,
-                );
-                frame.stroke_rectangle(
-                    IcedPoint::new(sr.x, sr.y),
-                    Size::new(sr.width, sr.height),
-                    Stroke::default()
-                        .with_color(Color::from_rgba8(255, 255, 255, 0.85))
-                        .with_width(1.2),
-                );
-            }
-            _ => {}
-        },
-        DragState::DrawingFreehand { points } if points.len() >= 2 => {
-            let path = Path::new(|pb| {
-                pb.move_to(tf.to_screen(points[0]));
-                for pt in points.iter().skip(1) {
-                    pb.line_to(tf.to_screen(*pt));
+                    pb.line_to(place(*point));
                 }
-            });
-            frame.stroke(
-                &path,
+            }
+            if matches!(outline, Outline::Polygon(_)) {
+                pb.close();
+            }
+        }),
+        Outline::RoundedRect(rect, radius) => {
+            let sr = tf.to_screen_rect(rect.translate(dx, dy));
+            Path::rounded_rectangle(sr.position(), sr.size(), (radius * tf.scale).into())
+        }
+        Outline::Circle(center, radius) => Path::circle(place(*center), radius * tf.scale),
+    };
+    for shape in shapes {
+        match shape {
+            Shape::Fill { outline, color } => {
+                frame.fill(&trace(outline), theme::to_iced_color(*color));
+            }
+            Shape::Stroke {
+                outline,
+                color,
+                width,
+            } => frame.stroke(
+                &trace(outline),
                 Stroke::default()
-                    .with_color(color)
-                    .with_width(stroke_w)
+                    .with_color(theme::to_iced_color(*color))
+                    .with_width((width * tf.scale).max(1.0))
                     .with_line_cap(canvas::LineCap::Round)
                     .with_line_join(canvas::LineJoin::Round),
-            );
+            ),
+            Shape::Label {
+                text,
+                at,
+                size,
+                centered,
+            } => {
+                let mut label = Text {
+                    content: text.clone(),
+                    position: place(*at),
+                    color: Color::WHITE,
+                    size: (size * tf.scale).into(),
+                    ..Text::default()
+                };
+                if *centered {
+                    label.align_x = iced::alignment::Horizontal::Center.into();
+                    label.align_y = iced::alignment::Vertical::Center;
+                }
+                frame.fill_text(label);
+            }
         }
-        _ => {}
     }
 }
 
-fn draw_arrow(frame: &mut Frame, start: IcedPoint, end: IcedPoint, color: Color, stroke_w: f32) {
-    let dx = end.x - start.x;
-    let dy = end.y - start.y;
-    let len = (dx * dx + dy * dy).sqrt();
-    if len < 1.0 {
-        return;
-    }
-    let ux = dx / len;
-    let uy = dy / len;
-    let head_len = (stroke_w * 4.0 + 10.0).min(len * 0.65);
-    let head_w = head_len * 0.62;
-    let shaft_end = IcedPoint::new(end.x - ux * head_len * 0.72, end.y - uy * head_len * 0.72);
-    frame.stroke(
-        &Path::line(start, shaft_end),
-        Stroke::default()
-            .with_color(color)
-            .with_width(stroke_w)
-            .with_line_cap(canvas::LineCap::Round),
-    );
-    let left = IcedPoint::new(
-        end.x - ux * head_len - uy * head_w * 0.5,
-        end.y - uy * head_len + ux * head_w * 0.5,
-    );
-    let right = IcedPoint::new(
-        end.x - ux * head_len + uy * head_w * 0.5,
-        end.y - uy * head_len - ux * head_w * 0.5,
-    );
-    let head = Path::new(|pb| {
-        pb.move_to(end);
-        pb.line_to(left);
-        pb.line_to(right);
-        pb.close();
-    });
-    frame.fill(&head, color);
+fn screen_text_width(text: &str, font_size: f32) -> f32 {
+    (text.chars().count() as f32 * font_size * 0.58).max(14.0)
 }
 
 fn draw_loupe(

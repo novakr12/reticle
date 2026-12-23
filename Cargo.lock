@@ -2623,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "reticle"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "iced",
  "iced_layershell",
@@ -2636,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "reticle-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ab_glyph",
  "arboard",
