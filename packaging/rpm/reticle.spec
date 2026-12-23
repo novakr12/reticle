@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.4
+Version:        0.1.5
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -80,6 +80,10 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.5-1
+- Show the recording buttons, quality and frame rate on the normal bar
+- Label Ctrl+R as recording the full screen when nothing is selected
+
 * Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.4-1
 - Add a Censor tool that covers parts of a screenshot with solid black bars (0.1.4)
 
