@@ -2,6 +2,7 @@ use super::*;
 
 impl App {
     pub(super) fn on_set_crop(&mut self, crop: Option<Rect>) -> Task<Message> {
+        self.bars_hidden = false;
         let first_crop = self.doc.crop.is_none() && crop.is_some();
         self.doc.crop = crop;
         if crop.is_some() {
@@ -17,6 +18,7 @@ impl App {
     }
 
     pub(super) fn on_add_annotation(&mut self, kind: AnnotationKind) -> Task<Message> {
+        self.bars_hidden = false;
         let is_privacy = kind.hides_pixels();
         self.doc
             .push_annotation(self.active_color, self.stroke_width, kind);
@@ -28,6 +30,7 @@ impl App {
     }
 
     pub(super) fn on_translate_annotation(&mut self, id: u64, dx: f32, dy: f32) -> Task<Message> {
+        self.bars_hidden = false;
         let is_privacy = self
             .doc
             .annotations

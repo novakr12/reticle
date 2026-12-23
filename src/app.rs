@@ -1,7 +1,9 @@
 mod handlers;
 
-use crate::canvas::ReticleCanvas;
+use crate::bars::{self, Spot};
+use crate::canvas::{ReticleCanvas, on_screen};
 use crate::theme;
+use iced::alignment::Horizontal;
 use iced::font::{self, Font};
 use iced::keyboard::{self, Key, key::Named};
 use iced::time::{self, Duration};
@@ -161,6 +163,8 @@ pub enum Message {
         dx: f32,
         dy: f32,
     },
+    HideBars,
+    ShowBars,
     SelectAnnotation(Option<u64>),
     DeleteSelected,
     BeginTextInput(Point),
@@ -224,6 +228,7 @@ pub struct App {
     hover_box_target: Option<Rect>,
     hover_box_anim: Option<Rect>,
     last_frame: Option<Instant>,
+    bars_hidden: bool,
 }
 
 impl App {
@@ -273,6 +278,7 @@ impl App {
             hover_box_target: None,
             hover_box_anim: None,
             last_frame: None,
+            bars_hidden: false,
         };
         let detect_task = Task::perform(
             async move {
@@ -521,6 +527,14 @@ impl App {
             }
             Message::AddAnnotation(kind) => self.on_add_annotation(kind),
             Message::TranslateAnnotation { id, dx, dy } => self.on_translate_annotation(id, dx, dy),
+            Message::HideBars => {
+                self.bars_hidden = true;
+                Task::none()
+            }
+            Message::ShowBars => {
+                self.bars_hidden = false;
+                Task::none()
+            }
             Message::SelectAnnotation(id) => {
                 self.selected_annotation = id;
                 Task::none()
@@ -725,28 +739,67 @@ impl App {
             beautify: self.beautify,
             frame_radius: self.config.frame_radius,
             hover_box_anim: self.hover_box_anim,
+            bars_hidden: self.bars_hidden,
         })
         .width(Fill)
         .height(Fill);
 
-        let mut overlay = column![].width(Fill).height(Fill);
+        stack![
+            base_layer,
+            canvas_layer,
+            responsive(move |size| self.view_bars(size))
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
 
-        // Hide the top toolbar while dragging the initial region so nothing obstructs capture.
-        if self.doc.crop.is_some() {
-            overlay = overlay.push(
-                container(self.view_top_toolbar())
-                    .width(Fill)
-                    .center_x(Fill)
-                    .padding(Padding {
-                        top: 2.0 + 12.0 * self.toolbar_slide,
-                        right: 14.0,
-                        bottom: 0.0,
-                        left: 14.0,
-                    }),
-            );
+    fn view_bars(&self, size: iced::Size) -> Element<'_, Message> {
+        let spots = self
+            .doc
+            .crop
+            .map(|crop| bars::place(size, on_screen(size, &self.base_frame, crop)));
+        let tools = spots.filter(|_| !self.bars_hidden).map(|bars| bars.tools);
+        let actions = (!self.bars_hidden).then(|| {
+            spots.map_or(
+                Spot {
+                    top: false,
+                    side: Horizontal::Center,
+                    covers: false,
+                },
+                |bars| bars.actions,
+            )
+        });
+
+        let mut col = column![].width(Fill).height(Fill);
+
+        if let Some(spot) = tools.filter(|spot| spot.top) {
+            col = col.push(bar_row(
+                self.view_top_toolbar(),
+                spot.side,
+                Padding {
+                    top: 2.0 + 12.0 * self.toolbar_slide,
+                    right: bars::MARGIN,
+                    bottom: 0.0,
+                    left: bars::MARGIN,
+                },
+            ));
         }
 
-        overlay = overlay.push(space().height(Fill));
+        if let Some(spot) = actions.filter(|spot| spot.top) {
+            col = col.push(bar_row(
+                self.view_bottom_bar(),
+                spot.side,
+                Padding {
+                    top: bars::GAP,
+                    right: bars::MARGIN,
+                    bottom: 0.0,
+                    left: bars::MARGIN,
+                },
+            ));
+        }
+
+        col = col.push(space().height(Fill));
 
         if let Some((_, ref draft)) = self.pending_text {
             let prompt = container(
@@ -778,27 +831,38 @@ impl App {
             .padding(8)
             .style(theme::toolbar_pill());
 
-            overlay = overlay
+            col = col
                 .push(container(prompt).width(Fill).center_x(Fill))
                 .push(space().height(10));
         }
 
-        overlay = overlay.push(
-            container(self.view_bottom_bar())
-                .width(Fill)
-                .center_x(Fill)
-                .padding(Padding {
+        if let Some(spot) = tools.filter(|spot| !spot.top) {
+            col = col.push(bar_row(
+                self.view_top_toolbar(),
+                spot.side,
+                Padding {
                     top: 0.0,
-                    right: 14.0,
-                    bottom: 14.0,
-                    left: 14.0,
-                }),
-        );
+                    right: bars::MARGIN,
+                    bottom: bars::GAP,
+                    left: bars::MARGIN,
+                },
+            ));
+        }
 
-        stack![base_layer, canvas_layer, overlay]
-            .width(Fill)
-            .height(Fill)
-            .into()
+        if let Some(spot) = actions.filter(|spot| !spot.top) {
+            col = col.push(bar_row(
+                self.view_bottom_bar(),
+                spot.side,
+                Padding {
+                    top: 0.0,
+                    right: bars::MARGIN,
+                    bottom: bars::MARGIN,
+                    left: bars::MARGIN,
+                },
+            ));
+        }
+
+        col.into()
     }
 
     fn view_top_toolbar(&self) -> Element<'_, Message> {
@@ -1296,6 +1360,18 @@ fn key_hint<'a>(key: &'a str, label: &'a str) -> Element<'a, Message> {
     row![kbd(key), text(label).size(11).color(theme::MUTED)]
         .spacing(5)
         .align_y(Alignment::Center)
+        .into()
+}
+
+fn bar_row<'a>(
+    bar: Element<'a, Message>,
+    side: Horizontal,
+    padding: Padding,
+) -> Element<'a, Message> {
+    container(bar)
+        .width(Fill)
+        .align_x(side)
+        .padding(padding)
         .into()
 }
 

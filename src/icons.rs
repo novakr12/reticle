@@ -7,8 +7,12 @@ pub fn rasterize_svg(svg: &str, pixels: u32) -> Option<Vec<u8>> {
     if pixels == 0 {
         return None;
     }
-    let tree =
-        resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_data(
+        svg.as_bytes(),
+        &resvg::usvg::Options::default(),
+        &resvg::usvg::Resolvers::default(),
+    )
+    .ok()?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pixels, pixels)?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {

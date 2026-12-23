@@ -1,4 +1,5 @@
 mod app;
+mod bars;
 mod canvas;
 mod icons;
 mod pin;

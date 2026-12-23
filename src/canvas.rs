@@ -1,4 +1,5 @@
 use crate::app::Message;
+use crate::bars;
 use crate::theme;
 use iced::font::Font;
 use iced::keyboard::{self, Key};
@@ -143,6 +144,10 @@ impl ViewportTransform {
     }
 }
 
+pub fn on_screen(size: Size, frame: &RgbaFrame, crop: Rect) -> Rectangle {
+    ViewportTransform::fit(size, frame.width, frame.height).to_screen_rect(crop)
+}
+
 #[derive(Debug, Clone)]
 pub enum DragState {
     SelectingCrop {
@@ -204,6 +209,7 @@ pub struct ReticleCanvas<'a> {
     pub beautify: bool,
     pub frame_radius: f32,
     pub hover_box_anim: Option<Rect>,
+    pub bars_hidden: bool,
 }
 
 impl ReticleCanvas<'_> {
@@ -585,7 +591,7 @@ impl ReticleCanvas<'_> {
 
     fn on_right_press(&self, state: &mut CanvasState) -> Option<canvas::Action<Message>> {
         if state.drag.take().is_some() {
-            return Some(canvas::Action::request_redraw().and_capture());
+            return Some(canvas::Action::publish(Message::ShowBars).and_capture());
         }
         if self.selected_annotation.is_some() {
             return Some(canvas::Action::publish(Message::SelectAnnotation(None)).and_capture());
@@ -723,11 +729,11 @@ impl ReticleCanvas<'_> {
                         canvas::Action::publish(Message::SetCrop(Some(rect))).and_capture(),
                     );
                 }
-                return Some(canvas::Action::request_redraw().and_capture());
+                return Some(canvas::Action::publish(Message::ShowBars).and_capture());
             }
             DragState::ResizingCrop { current, .. } | DragState::MovingCrop { current, .. } => {
                 if current.w < 4.0 || current.h < 4.0 {
-                    return Some(canvas::Action::request_redraw().and_capture());
+                    return Some(canvas::Action::publish(Message::ShowBars).and_capture());
                 }
                 return Some(
                     canvas::Action::publish(Message::SetCrop(Some(current))).and_capture(),
@@ -749,14 +755,14 @@ impl ReticleCanvas<'_> {
                         .and_capture(),
                     );
                 }
-                return Some(canvas::Action::request_redraw().and_capture());
+                return Some(canvas::Action::publish(Message::ShowBars).and_capture());
             }
             DragState::DrawingShape { start, current } => {
                 if start.distance_to(current) < 4.0 {
-                    return Some(canvas::Action::request_redraw().and_capture());
+                    return Some(canvas::Action::publish(Message::ShowBars).and_capture());
                 }
                 let Some(kind) = self.dragged_shape(start, current) else {
-                    return Some(canvas::Action::request_redraw().and_capture());
+                    return Some(canvas::Action::publish(Message::ShowBars).and_capture());
                 };
                 return Some(canvas::Action::publish(Message::AddAnnotation(kind)).and_capture());
             }
@@ -771,7 +777,21 @@ impl ReticleCanvas<'_> {
                 }
             }
         }
-        None
+        Some(canvas::Action::publish(Message::ShowBars).and_capture())
+    }
+
+    fn drag_needs_room(&self, drag: Option<&DragState>, size: Size) -> bool {
+        match drag {
+            None => false,
+            Some(
+                DragState::SelectingCrop { .. }
+                | DragState::ResizingCrop { .. }
+                | DragState::MovingCrop { .. },
+            ) => true,
+            Some(_) => self.doc.crop.is_some_and(|crop| {
+                bars::place(size, on_screen(size, self.base_frame, crop)).covers()
+            }),
+        }
     }
 }
 
@@ -801,7 +821,13 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
         };
         match event {
             mouse::Event::WheelScrolled { delta } => self.on_wheel(state, delta, img_pt),
-            mouse::Event::CursorMoved { .. } => self.on_cursor_moved(state, img_pt, 8.0 / tf.scale),
+            mouse::Event::CursorMoved { .. } => {
+                let action = self.on_cursor_moved(state, img_pt, 8.0 / tf.scale);
+                if !self.bars_hidden && self.drag_needs_room(state.drag.as_ref(), bounds.size()) {
+                    return Some(canvas::Action::publish(Message::HideBars).and_capture());
+                }
+                action
+            }
             mouse::Event::ButtonPressed(mouse::Button::Right) => self.on_right_press(state),
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 self.on_left_press(state, tf, cursor_pos, img_pt)
@@ -877,6 +903,17 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                         | DragState::MovingCrop { .. }
                 )
             );
+            let (top_clearance, bottom_clearance) = if self.bars_hidden {
+                (bars::MARGIN, bars::MARGIN)
+            } else if let Some(crop) = self.doc.crop {
+                bars::place(
+                    bounds.size(),
+                    on_screen(bounds.size(), self.base_frame, crop),
+                )
+                .edge_heights()
+            } else {
+                (bars::MARGIN, bars::edge_height(1))
+            };
             draw_crop_chrome(
                 &mut frame,
                 bounds.size(),
@@ -886,7 +923,7 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                 is_dragging_crop,
                 self.beautify,
                 self.frame_radius,
-                self.doc.crop.is_some(),
+                (top_clearance, bottom_clearance),
             );
 
             // Magnetic snap guide hairlines when an edge is snapped during drag/resize.
@@ -1120,7 +1157,7 @@ fn draw_crop_chrome(
     is_dragging_crop: bool,
     beautify: bool,
     frame_radius: f32,
-    toolbar_visible: bool,
+    (top_clearance, bottom_clearance): (f32, f32),
 ) {
     let sr = tf.to_screen_rect(crop);
 
@@ -1252,8 +1289,7 @@ fn draw_crop_chrome(
     };
     let pill_w = (label.chars().count() as f32 * 6.8 + 16.0).max(62.0);
     let pill_h = 22.0;
-    let top_clearance = if toolbar_visible { 72.0 } else { 14.0 };
-    let bottom_limit = bounds.height - 68.0;
+    let bottom_limit = bounds.height - bottom_clearance;
     let pill_y = if sr.y - pill_h - 8.0 >= top_clearance {
         sr.y - pill_h - 8.0
     } else if sr.y + sr.height + 8.0 + pill_h <= bottom_limit {

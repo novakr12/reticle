@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "reticle"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 description = "Fast, local-first screenshot and annotation tool for Wayland and Windows"
 license = "AGPL-3.0-or-later"
@@ -23,7 +23,7 @@ iced = { version = "0.14", default-features = false, features = [
     "wgpu",
     "x11",
 ] }
-resvg = { version = "0.48", default-features = false }
+resvg = { version = "0.51", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
