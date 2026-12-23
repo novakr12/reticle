@@ -34,6 +34,8 @@ Ctrl+Print  -> reticle --full --save
 Super+Print -> reticle --record
 ```
 
+`--full --copy` and `--full --save` show a notification when they are done.
+
 For floating window rules, match app ID `io.github.novakr12.ReticlePin` for pinned previews.
 
 Run `reticle --help` for all CLI flags (`--region`, `--full`, `--copy`, `--save [PATH]`, `--file <PATH>`, `--pin <PATH>`, `--delay <MS>`, `--record`, `--gif`).

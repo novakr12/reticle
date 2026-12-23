@@ -151,6 +151,19 @@ fn record(region: Rect, format: Format) -> ! {
     std::process::exit(code);
 }
 
+fn notify(title: &str, body: &str) {
+    #[cfg(target_os = "linux")]
+    reticle_core::record::notify(title, body);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (title, body);
+}
+
+fn fail(message: &str) -> ! {
+    eprintln!("{message}");
+    notify("Screenshot failed", message);
+    std::process::exit(1);
+}
+
 fn print_help() {
     println!(
         "Reticle {}\n\
@@ -250,6 +263,9 @@ fn main() {
         None => match capture::capture_screen() {
             Ok(f) => f,
             Err(err) => {
+                if opts.full && (opts.copy || opts.save) {
+                    fail(&format!("capture failed: {err}"));
+                }
                 eprintln!("capture failed: {err}");
                 std::process::exit(1);
             }
@@ -260,33 +276,34 @@ fn main() {
     if opts.full && (opts.copy || opts.save) {
         let png = match output::encode_png(&frame) {
             Ok(b) => b,
-            Err(err) => {
-                eprintln!("PNG encode failed: {err}");
-                std::process::exit(1);
-            }
+            Err(err) => fail(&format!("PNG encode failed: {err}")),
         };
+        let mut saved = None;
         if opts.save {
             let cfg = Config::load();
             match output::save_png(&png, &cfg.effective_save_dir(), opts.save_path.as_deref()) {
                 Ok(path) => {
                     println!("{}", path.display());
                     if let Err(err) = output::run_after_save(&cfg.after_save, &path) {
-                        eprintln!("{err}");
-                        std::process::exit(1);
+                        fail(&format!("{err}"));
                     }
+                    saved = Some(path);
                 }
-                Err(err) => {
-                    eprintln!("save failed: {err}");
-                    std::process::exit(1);
-                }
+                Err(err) => fail(&format!("save failed: {err}")),
             }
         }
         if opts.copy
             && let Err(err) = output::copy_png_to_clipboard(&png, &frame)
         {
-            eprintln!("clipboard copy failed: {err}");
-            std::process::exit(1);
+            fail(&format!("clipboard copy failed: {err}"));
         }
+        let body = saved.as_ref().map(|path| path.display().to_string());
+        let title = match (&body, opts.copy) {
+            (Some(_), true) => "Screenshot saved and copied",
+            (Some(_), false) => "Screenshot saved",
+            (None, _) => "Screenshot copied",
+        };
+        notify(title, body.as_deref().unwrap_or(""));
         return;
     }
 
