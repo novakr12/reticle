@@ -6,6 +6,7 @@ use iced_layershell::reexport::{
     Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption,
 };
 use iced_layershell::settings::{LayerShellSettings, StartMode};
+use reticle_core::capture::Monitor;
 use reticle_core::config::Config;
 use reticle_core::record::{self, Format, Recording};
 use reticle_core::{Rect, capture, output};
@@ -45,6 +46,9 @@ fn record_and_save(region: Rect, format: Format) -> io::Result<PathBuf> {
         return Err(io::Error::other("recording a GIF needs ffmpeg"));
     }
     let config = Config::load();
+    if let Some(message) = config.damage_message() {
+        record::notify("Reticle", &message);
+    }
     let quality = config.record_quality;
     let fps = match format {
         Format::Mp4 => config.record_fps,
@@ -62,7 +66,11 @@ fn record_and_save(region: Rect, format: Format) -> io::Result<PathBuf> {
 
 fn show_bar(recording: Recording, region: Rect) -> Recording {
     let center = (region.x + region.w / 2.0, region.y + region.h / 2.0);
-    let Some((name, monitor)) = capture::monitor_at(center.0, center.1) else {
+    let Some(Monitor {
+        name,
+        area: monitor,
+    }) = capture::monitor_at(center.0, center.1)
+    else {
         return recording;
     };
     let (x, y) = bar_position(region, monitor);

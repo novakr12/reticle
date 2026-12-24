@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.9
+Version:        0.1.10
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -81,6 +81,15 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Thu Dec 24 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.10-1
+- Blur and Pixelate hide large text too
+- Labels are saved with the right size and font, on every system and in every language
+- A label you are still typing is kept when you copy, save or pin
+- With two monitors, only the one you are using is captured
+- Whole windows can be snapped to on busy screens, and selections are exact to the pixel
+- Drags no longer get stuck, and clicks no longer go through the bars
+- No more black window on Windows
+
 * Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.9-1
 - Keep the bars off the selection, and hide them while dragging
 

@@ -114,6 +114,13 @@ impl Rect {
         }
     }
 
+    pub fn to_whole_pixels(self) -> Self {
+        Self::from_points(
+            Point::new(self.x.round(), self.y.round()),
+            Point::new(self.right().round(), self.bottom().round()),
+        )
+    }
+
     pub fn clamp_to(self, width: u32, height: u32) -> Self {
         let r = self.normalized();
         let max_w = width as f32;
@@ -259,6 +266,28 @@ impl RgbaFrame {
             width: w,
             height: h,
             pixels: out,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(target_os = "windows")]
+pub fn attach_parent_console() {
+    use ::windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+#[cfg(target_os = "windows")]
+pub fn show_error_box(message: &str) {
+    use ::windows::Win32::System::Console::GetConsoleWindow;
+    use ::windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_SETFOREGROUND, MessageBoxW};
+    use ::windows::core::{HSTRING, w};
+    unsafe {
+        if GetConsoleWindow().is_invalid() {
+            let style = MB_ICONERROR | MB_SETFOREGROUND;
+            MessageBoxW(None, &HSTRING::from(message), w!("Reticle"), style);
         }
     }
 }

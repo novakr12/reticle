@@ -1,7 +1,9 @@
 use crate::annotations::AnnotationKind;
+use crate::render::measure_text_width;
 use crate::{ColorRgba, Point, Rect};
 
 const PILL: ColorRgba = ColorRgba::rgba(0x0F, 0x10, 0x14, 224);
+const TEXT_PAD: Point = Point::new(9.0, 6.0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outline {
@@ -30,14 +32,7 @@ pub enum Shape {
     },
 }
 
-pub type TextWidth = fn(&str, f32) -> f32;
-
-pub fn annotation_shapes(
-    kind: &AnnotationKind,
-    color: ColorRgba,
-    stroke: f32,
-    text_width: TextWidth,
-) -> Vec<Shape> {
+pub fn annotation_shapes(kind: &AnnotationKind, color: ColorRgba, stroke: f32) -> Vec<Shape> {
     match kind {
         AnnotationKind::Arrow { start, end } => arrow(*start, *end, color, stroke),
         AnnotationKind::Rect { rect } => vec![Shape::Stroke {
@@ -58,13 +53,7 @@ pub fn annotation_shapes(
             pos,
             content,
             font_size,
-        } => text_pill(
-            *pos,
-            content,
-            *font_size,
-            text_width(content, *font_size),
-            color,
-        ),
+        } => text_pill(*pos, content, *font_size, color),
         AnnotationKind::Pixelate { .. }
         | AnnotationKind::Blur { .. }
         | AnnotationKind::Censor { .. } => Vec::new(),
@@ -140,23 +129,20 @@ fn callout(center: Point, label: &str, color: ColorRgba, stroke: f32) -> Vec<Sha
     ]
 }
 
-fn text_pill(
-    pos: Point,
-    content: &str,
-    font_size: f32,
-    text_width: f32,
-    color: ColorRgba,
-) -> Vec<Shape> {
+pub(crate) fn text_pill_rect(pos: Point, content: &str, font_size: f32) -> Rect {
+    Rect::new(
+        pos.x,
+        pos.y,
+        measure_text_width(content, font_size) + TEXT_PAD.x * 2.0,
+        font_size * 1.25 + TEXT_PAD.y * 2.0,
+    )
+}
+
+fn text_pill(pos: Point, content: &str, font_size: f32, color: ColorRgba) -> Vec<Shape> {
     if content.trim().is_empty() {
         return Vec::new();
     }
-    let pad = Point::new(9.0, 6.0);
-    let pill = Rect::new(
-        pos.x,
-        pos.y,
-        text_width + pad.x * 2.0,
-        font_size * 1.25 + pad.y * 2.0,
-    );
+    let pill = text_pill_rect(pos, content, font_size);
     vec![
         Shape::Fill {
             outline: Outline::RoundedRect(pill, 7.0),
@@ -169,7 +155,7 @@ fn text_pill(
         },
         Shape::Label {
             text: content.to_string(),
-            at: Point::new(pos.x + pad.x, pos.y + pad.y),
+            at: Point::new(pos.x + TEXT_PAD.x, pos.y + TEXT_PAD.y),
             size: font_size,
             centered: false,
         },
@@ -179,7 +165,6 @@ fn text_pill(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::measure_text_width;
 
     #[test]
     fn every_drawn_tool_has_shapes_and_filters_have_none() {
@@ -207,7 +192,7 @@ mod tests {
         ];
         for kind in &drawn {
             assert!(
-                !annotation_shapes(kind, ColorRgba::RED, 4.0, measure_text_width).is_empty(),
+                !annotation_shapes(kind, ColorRgba::RED, 4.0).is_empty(),
                 "{kind:?}"
             );
         }
@@ -222,7 +207,7 @@ mod tests {
         ];
         for kind in &hidden {
             assert!(
-                annotation_shapes(kind, ColorRgba::RED, 4.0, measure_text_width).is_empty(),
+                annotation_shapes(kind, ColorRgba::RED, 4.0).is_empty(),
                 "{kind:?}"
             );
         }
@@ -238,7 +223,7 @@ mod tests {
         ];
         for kind in &blank {
             assert!(
-                annotation_shapes(kind, ColorRgba::RED, 4.0, measure_text_width).is_empty(),
+                annotation_shapes(kind, ColorRgba::RED, 4.0).is_empty(),
                 "{kind:?}"
             );
         }
@@ -250,7 +235,7 @@ mod tests {
             start: Point::new(10.0, 10.0),
             end: Point::new(110.0, 10.0),
         };
-        let shapes = annotation_shapes(&kind, ColorRgba::RED, 4.0, measure_text_width);
+        let shapes = annotation_shapes(&kind, ColorRgba::RED, 4.0);
         assert_eq!(shapes.len(), 2);
 
         match &shapes[0] {

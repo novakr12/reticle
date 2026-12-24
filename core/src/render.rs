@@ -1,8 +1,10 @@
 use crate::annotations::{Annotation, AnnotationKind};
 use crate::shapes::{Outline, Shape, annotation_shapes};
 use crate::{ColorRgba, Rect, RgbaFrame};
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
-use std::sync::OnceLock;
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke,
     Transform,
@@ -85,7 +87,7 @@ pub fn pixelate_region(
 /// Apply a fast 3-pass separable box blur approximating a Gaussian blur.
 pub fn blur_region(frame: &RgbaFrame, rect: Rect, radius: u32) -> Option<(Rect, RgbaFrame)> {
     let (x0, y0, w, h) = rect.to_pixel_bounds(frame.width, frame.height)?;
-    let r = radius.clamp(1, 32) as usize;
+    let r = radius.clamp(1, 1024) as usize;
     let mut current = frame.crop(Rect::new(x0 as f32, y0 as f32, w as f32, h as f32));
     let mut tmp = vec![0u8; current.pixels.len()];
 
@@ -200,19 +202,11 @@ struct HiddenPatch {
 #[derive(Default)]
 pub struct PatchCache(Vec<HiddenPatch>);
 
-pub fn hide_pixels(
-    frame: &mut RgbaFrame,
-    annotations: &[Annotation],
-    ox: f32,
-    oy: f32,
-    cache: &mut PatchCache,
-) {
+pub fn hide_pixels(frame: &mut RgbaFrame, annotations: &[Annotation], cache: &mut PatchCache) {
     let mut bars = Vec::new();
     for ann in annotations {
         if let AnnotationKind::Censor { rect } = &ann.kind
-            && let Some(area) = rect
-                .translate(-ox, -oy)
-                .to_pixel_bounds(frame.width, frame.height)
+            && let Some(area) = rect.to_pixel_bounds(frame.width, frame.height)
         {
             let bar = RgbaFrame::new_filled(area.2, area.3, ColorRgba::rgb(0, 0, 0));
             blit_patch(frame, &bar, area.0, area.1);
@@ -225,7 +219,6 @@ pub fn hide_pixels(
         else {
             continue;
         };
-        let rect = rect.translate(-ox, -oy);
         let Some(area) = rect.to_pixel_bounds(frame.width, frame.height) else {
             continue;
         };
@@ -244,9 +237,9 @@ pub fn hide_pixels(
             None => {
                 let made = match &ann.kind {
                     AnnotationKind::Pixelate { block_size, .. } => {
-                        pixelate_region(frame, rect, *block_size)
+                        pixelate_region(frame, *rect, *block_size)
                     }
-                    AnnotationKind::Blur { radius, .. } => blur_region(frame, rect, *radius),
+                    AnnotationKind::Blur { radius, .. } => blur_region(frame, *rect, *radius),
                     _ => None,
                 };
                 let Some((_, pixels)) = made else {
@@ -281,21 +274,17 @@ pub fn render_export(
         return RgbaFrame::new_filled(1, 1, ColorRgba::BLACK);
     };
 
-    let mut cropped = base.crop(Rect::new(
+    // Step 1: Apply destructive privacy filters first.
+    let mut hidden = Cow::Borrowed(base);
+    if annotations.iter().any(|ann| ann.kind.hides_pixels()) {
+        hide_pixels(hidden.to_mut(), annotations, &mut PatchCache::default());
+    }
+    let cropped = hidden.crop(Rect::new(
         crop_x as f32,
         crop_y as f32,
         crop_w as f32,
         crop_h as f32,
     ));
-
-    // Step 1: Apply destructive privacy filters in crop space first.
-    hide_pixels(
-        &mut cropped,
-        annotations,
-        crop_x as f32,
-        crop_y as f32,
-        &mut PatchCache::default(),
-    );
 
     // Step 2: Paint vector annotations with tiny-skia.
     let mut pixmap = rgba_to_pixmap(&cropped);
@@ -366,7 +355,7 @@ fn skia_paint(color: ColorRgba) -> Paint<'static> {
 
 fn draw_annotation(pixmap: &mut Pixmap, ann: &Annotation, ox: f32, oy: f32) {
     let transform = Transform::from_translate(-ox, -oy);
-    for shape in annotation_shapes(&ann.kind, ann.color, ann.stroke, measure_text_width) {
+    for shape in annotation_shapes(&ann.kind, ann.color, ann.stroke) {
         match shape {
             Shape::Fill { outline, color } => {
                 if let Some(path) = outline_path(&outline) {
@@ -401,7 +390,10 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &Annotation, ox: f32, oy: f32) {
                 centered,
             } => {
                 let (dx, dy) = if centered {
-                    (measure_text_width(&text, size) * 0.5, size * 0.5)
+                    (
+                        measure_text_width(&text, size) * 0.5,
+                        size * LINE_HEIGHT * 0.5,
+                    )
                 } else {
                     (0.0, 0.0)
                 };
@@ -539,51 +531,38 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<tiny
     pb.finish()
 }
 
-fn load_system_font() -> Option<&'static FontArc> {
-    static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        let candidates: &[&str] = &[
-            "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
-            "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
-            "C:\\Windows\\Fonts\\segoeuib.ttf",
-            "C:\\Windows\\Fonts\\segoeui.ttf",
-            "C:\\Windows\\Fonts\\arial.ttf",
-        ];
-        for path in candidates {
-            if let Ok(bytes) = std::fs::read(path)
-                && let Ok(font) = FontArc::try_from_vec(bytes)
-            {
-                return Some(font);
-            }
-        }
-        None
-    })
-    .as_ref()
+const LINE_HEIGHT: f32 = 1.3;
+
+static LABEL_FONTS: LazyLock<Mutex<(FontSystem, SwashCache)>> =
+    LazyLock::new(|| Mutex::new((FontSystem::new(), SwashCache::new())));
+
+fn lay_out_label(fonts: &mut FontSystem, text: &str, font_size: f32) -> Buffer {
+    let mut buffer = Buffer::new_empty(Metrics::relative(font_size, LINE_HEIGHT));
+    if !fonts.db().is_empty() {
+        let shaping = if text.is_ascii() {
+            Shaping::Basic
+        } else {
+            Shaping::Advanced
+        };
+        let bold = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
+        buffer.set_text(fonts, text, &bold, shaping, None);
+    }
+    buffer
 }
 
-pub(crate) fn measure_text_width(text: &str, font_size: f32) -> f32 {
-    if let Some(font) = load_system_font() {
-        let scale = PxScale::from(font_size);
-        let scaled = font.as_scaled(scale);
-        let mut width = 0.0_f32;
-        let mut prev = None;
-        for ch in text.chars() {
-            let gid = scaled.glyph_id(ch);
-            if let Some(p) = prev {
-                width += scaled.kern(p, gid);
-            }
-            width += scaled.h_advance(gid);
-            prev = Some(gid);
-        }
-        width
-    } else {
-        text.chars().count() as f32 * font_size * 0.62
-    }
+pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
+    static WIDTHS: LazyLock<Mutex<HashMap<(String, u32), f32>>> = LazyLock::new(Mutex::default);
+
+    let mut widths = WIDTHS.lock().unwrap_or_else(|e| e.into_inner());
+    *widths
+        .entry((text.to_string(), font_size.to_bits()))
+        .or_insert_with(|| {
+            let mut labels = LABEL_FONTS.lock().unwrap_or_else(|e| e.into_inner());
+            lay_out_label(&mut labels.0, text, font_size)
+                .layout_runs()
+                .map(|run| run.line_w)
+                .fold(0.0, f32::max)
+        })
 }
 
 fn draw_text_on_pixmap(
@@ -598,51 +577,28 @@ fn draw_text_on_pixmap(
     let ph = pixmap.height() as i32;
     let data = pixmap.data_mut();
 
-    let Some(font) = load_system_font() else {
-        // Minimal fallback block marker when no system TTF is installed.
-        let bx = x.round() as i32;
-        let by = (y + font_size * 0.25).round() as i32;
-        let bw = (measure_text_width(text, font_size)).round() as i32;
-        let bh = (font_size * 0.5).max(3.0).round() as i32;
-        for py in by.max(0)..(by + bh).min(ph) {
-            for px in bx.max(0)..(bx + bw).min(pw) {
-                blend_pixel(data, pw as usize, px as usize, py as usize, color, 0.9);
-            }
-        }
-        return;
-    };
-
-    let scale = PxScale::from(font_size);
-    let scaled = font.as_scaled(scale);
-    let ascent = scaled.ascent();
-    let mut pen_x = x;
-    let baseline_y = y + ascent;
-    let mut prev = None;
-
-    for ch in text.chars() {
-        let gid = scaled.glyph_id(ch);
-        if let Some(p) = prev {
-            pen_x += scaled.kern(p, gid);
-        }
-        let glyph = gid.with_scale_and_position(scale, ab_glyph::point(pen_x, baseline_y));
-        if let Some(outlined) = font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            outlined.draw(|gx, gy, cov| {
-                let px = bounds.min.x as i32 + gx as i32;
-                let py = bounds.min.y as i32 + gy as i32;
-                if px >= 0 && px < pw && py >= 0 && py < ph && cov > 0.005 {
-                    blend_pixel(data, pw as usize, px as usize, py as usize, color, cov);
+    let mut labels = LABEL_FONTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (fonts, images) = &mut *labels;
+    let buffer = lay_out_label(fonts, text, font_size);
+    let base = cosmic_text::Color::rgb(color.r, color.g, color.b);
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            let placed = glyph.physical((x, y), 1.0);
+            let baseline = placed.y + run.line_y.round() as i32;
+            images.with_pixels(fonts, placed.cache_key, base, |gx, gy, ink| {
+                let (px, py) = (placed.x + gx, baseline + gy);
+                if px >= 0 && px < pw && py >= 0 && py < ph && ink.a() > 0 {
+                    let ink = ColorRgba::rgba(ink.r(), ink.g(), ink.b(), ink.a());
+                    blend_pixel(data, pw as usize, px as usize, py as usize, ink);
                 }
             });
         }
-        pen_x += scaled.h_advance(gid);
-        prev = Some(gid);
     }
 }
 
-fn blend_pixel(data: &mut [u8], width: usize, x: usize, y: usize, color: ColorRgba, coverage: f32) {
+fn blend_pixel(data: &mut [u8], width: usize, x: usize, y: usize, color: ColorRgba) {
     let idx = (y * width + x) * 4;
-    let src_a = (f32::from(color.a) / 255.0 * coverage).clamp(0.0, 1.0);
+    let src_a = f32::from(color.a) / 255.0;
     let inv = 1.0 - src_a;
     // tiny-skia buffers store premultiplied RGBA.
     data[idx] = (f32::from(color.r) * src_a + f32::from(data[idx]) * inv)
@@ -841,6 +797,145 @@ mod tests {
         }
     }
 
+    fn stripes(width: u32, height: u32, stripe: u32) -> RgbaFrame {
+        let mut frame = RgbaFrame::new_filled(width, height, ColorRgba::rgb(0, 0, 0));
+        for (i, px) in frame.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if (i as u32 % width / stripe).is_multiple_of(2) {
+                px[..3].fill(255);
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn large_letters_do_not_survive_the_thinnest_pen() {
+        let base = stripes(1200, 400, 80);
+        let area = Rect::new(0.0, 0.0, 1200.0, 400.0);
+        let strength = crate::annotations::hiding_strength(area, 2.5);
+        let (_, blurred) = blur_region(&base, area, strength).expect("blur");
+        let middle: Vec<u8> = (400..800)
+            .filter_map(|x| blurred.pixel_at(x, 200))
+            .map(|px| px[0])
+            .collect();
+        let contrast = middle.iter().max().unwrap() - middle.iter().min().unwrap();
+        assert!(contrast < 8, "contrast was {contrast}");
+    }
+
+    #[test]
+    fn saved_picture_matches_the_preview_when_the_selection_cuts_a_filter() {
+        let base = RgbaFrame {
+            width: 80,
+            height: 60,
+            pixels: pattern_bytes(80 * 60 * 4),
+        };
+        let rect = Rect::new(5.0, 5.0, 50.0, 40.0);
+        let crop = Rect::new(21.0, 13.0, 40.0, 30.0);
+        for kind in [
+            AnnotationKind::Blur { rect, radius: 9 },
+            AnnotationKind::Pixelate {
+                rect,
+                block_size: 7,
+            },
+            AnnotationKind::Censor { rect },
+        ] {
+            let anns = [Annotation {
+                id: 1,
+                color: ColorRgba::RED,
+                stroke: 4.0,
+                kind,
+            }];
+            let mut preview = base.clone();
+            for px in preview.pixels.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            let opaque = preview.clone();
+            hide_pixels(&mut preview, &anns, &mut PatchCache::default());
+            let saved = render_export(&opaque, crop, &anns, ExportStyle::default());
+            assert_eq!(saved.pixels, preview.crop(crop).pixels);
+        }
+    }
+
+    fn has_label_fonts() -> bool {
+        !LABEL_FONTS.lock().unwrap().0.db().is_empty()
+    }
+
+    #[test]
+    fn label_ink_has_the_size_the_editor_shows() {
+        if !has_label_fonts() {
+            return;
+        }
+        let double = measure_text_width("Click here", 44.0);
+        assert!((double - measure_text_width("Click here", 22.0) * 2.0).abs() < 0.1);
+
+        let mut frame = Pixmap::new(200, 60).unwrap();
+        draw_text_on_pixmap(
+            &mut frame.as_mut(),
+            "Hg",
+            10.0,
+            10.0,
+            40.0,
+            ColorRgba::WHITE,
+        );
+        let inked: Vec<u32> = (0..60)
+            .filter(|&y| (0..200).any(|x| frame.pixel(x, y).unwrap().alpha() > 0))
+            .collect();
+        let height = inked.last().unwrap() - inked.first().unwrap();
+        assert!((34..=44).contains(&height), "ink height was {height}");
+    }
+
+    #[test]
+    fn characters_missing_from_the_label_font_use_another_font() {
+        if !has_label_fonts() {
+            return;
+        }
+        let mut labels = LABEL_FONTS.lock().unwrap();
+        let fonts = &mut labels.0;
+        for ch in ['→', '✓', '中', '😀'] {
+            let ids: Vec<_> = fonts.db().faces().map(|face| face.id).collect();
+            let installed = ids.into_iter().any(|id| {
+                let font = fonts.get_font(id, Weight::BOLD);
+                font.is_some_and(|font| font.as_swash().charmap().map(ch) != 0)
+            });
+            let label = lay_out_label(fonts, &ch.to_string(), 30.0);
+            let drawn = label.layout_runs().any(|run| run.glyphs[0].glyph_id != 0);
+            assert_eq!(drawn, installed, "{ch} is drawn as an empty box");
+        }
+    }
+
+    #[test]
+    fn hebrew_and_arabic_labels_read_from_right_to_left() {
+        if !has_label_fonts() {
+            return;
+        }
+        let mut labels = LABEL_FONTS.lock().unwrap();
+        for text in ["שלום עולם", "مرحبا بالعالم"] {
+            let label = lay_out_label(&mut labels.0, text, 30.0);
+            let run = label.layout_runs().next().unwrap();
+            let mut typed: Vec<_> = run.glyphs.iter().map(|g| (g.start, g.x)).collect();
+            typed.sort_by_key(|(start, _)| *start);
+            assert!(
+                typed.is_sorted_by(|(_, first), (_, next)| first >= next),
+                "{typed:?}"
+            );
+            assert!(typed.last().unwrap().1.abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn a_full_width_space_leaves_no_ink() {
+        let mut frame = Pixmap::new(60, 60).unwrap();
+        let space = "\u{3000}";
+        draw_text_on_pixmap(
+            &mut frame.as_mut(),
+            space,
+            10.0,
+            10.0,
+            30.0,
+            ColorRgba::WHITE,
+        );
+        assert!(frame.data().iter().all(|byte| *byte == 0));
+    }
+
     #[test]
     fn remembered_patches_match_a_fresh_render() {
         let base = RgbaFrame {
@@ -899,14 +994,8 @@ mod tests {
             let annotations: Vec<Annotation> = order.iter().map(|&i| filters[i].clone()).collect();
             let mut frame_a = base.clone();
             let mut frame_b = base.clone();
-            hide_pixels(&mut frame_a, &annotations, 0.0, 0.0, &mut shared_cache);
-            hide_pixels(
-                &mut frame_b,
-                &annotations,
-                0.0,
-                0.0,
-                &mut PatchCache::default(),
-            );
+            hide_pixels(&mut frame_a, &annotations, &mut shared_cache);
+            hide_pixels(&mut frame_b, &annotations, &mut PatchCache::default());
             assert_eq!(frame_a.pixels, frame_b.pixels, "order {order:?}");
         }
     }

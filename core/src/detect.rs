@@ -1,4 +1,5 @@
 use crate::{Point, Rect, RgbaFrame};
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxSource {
@@ -11,6 +12,16 @@ pub struct DetectedBox {
     pub rect: Rect,
     pub label: Option<String>,
     pub source: BoxSource,
+    pub fitted: bool,
+}
+
+impl DetectedBox {
+    pub fn fit_to(&mut self, frame: &RgbaFrame) {
+        if self.source == BoxSource::UiElement && !self.fitted {
+            self.rect = fit_to_pixels(frame, self.rect);
+            self.fitted = true;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +60,6 @@ impl EdgeGrid {
         let fw = frame.width as usize;
         let fh = frame.height as usize;
         let s = scale as usize;
-        let diff_thresh: u8 = 8;
 
         let mut h_edge = vec![0u8; sw * sh];
         let mut v_edge = vec![0u8; sw * sh];
@@ -85,7 +95,7 @@ impl EdgeGrid {
                     .abs_diff(pixels[ui])
                     .max(cg.abs_diff(pixels[ui + 1]))
                     .max(cb.abs_diff(pixels[ui + 2]));
-                if gh >= diff_thresh {
+                if gh >= EDGE_DIFF {
                     h_edge[dst_row + gx] = 1;
                 }
 
@@ -93,7 +103,7 @@ impl EdgeGrid {
                     .abs_diff(pixels[li])
                     .max(cg.abs_diff(pixels[li + 1]))
                     .max(cb.abs_diff(pixels[li + 2]));
-                if gv >= diff_thresh {
+                if gv >= EDGE_DIFF {
                     v_edge[dst_row + gx] = 1;
                 }
             }
@@ -151,6 +161,13 @@ impl EdgeGrid {
             v_stride,
             v_prefix,
         })
+    }
+
+    fn real_edge(&self, frame: &RgbaFrame, axis: Axis, seg: Seg) -> f32 {
+        let scale = self.scale as usize;
+        let at = (seg.pos * scale) as f32;
+        let span = (seg.start * scale) as f32..(seg.end * scale) as f32;
+        nearest_real_edge(frame, axis, at, span).unwrap_or(at)
     }
 
     #[inline]
@@ -358,6 +375,7 @@ impl EdgeGrid {
                         rect: Rect::new(x0 as f32 * scale_f, y0 as f32 * scale_f, rw, rh),
                         label: None,
                         source: BoxSource::UiElement,
+                        fitted: false,
                     });
                 }
             };
@@ -448,7 +466,10 @@ impl EdgeGrid {
         found
     }
 
-    fn detect_global_boxes_and_edges(&self) -> (Vec<DetectedBox>, Vec<f32>, Vec<f32>) {
+    fn detect_global_boxes_and_edges(
+        &self,
+        frame: &RgbaFrame,
+    ) -> (Vec<DetectedBox>, Vec<f32>, Vec<f32>) {
         let mut h_segs = extract_h_segments(&self.h_edge, self.sw, self.sh, 20);
         let mut v_segs = extract_v_segments(&self.v_edge, self.sw, self.sh, 20);
 
@@ -462,13 +483,13 @@ impl EdgeGrid {
         let mut v_edges = Vec::new();
         for seg in &v_segs {
             if seg.len() >= min_v_edge_len {
-                v_edges.push(seg.pos as f32 * scale_f);
+                v_edges.push(self.real_edge(frame, Axis::X, *seg));
             }
         }
         let mut h_edges = Vec::new();
         for seg in &h_segs {
             if seg.len() >= min_h_edge_len {
-                h_edges.push(seg.pos as f32 * scale_f);
+                h_edges.push(self.real_edge(frame, Axis::Y, *seg));
             }
         }
 
@@ -509,6 +530,7 @@ impl EdgeGrid {
                 rect: Rect::new(rx, ry, rw, rh),
                 label: None,
                 source: BoxSource::UiElement,
+                fitted: false,
             });
         };
 
@@ -560,6 +582,84 @@ impl EdgeGrid {
     }
 }
 
+const EDGE_DIFF: u8 = 8;
+const EDGE_REACH: i32 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    X,
+    Y,
+}
+
+fn is_real_edge(frame: &RgbaFrame, axis: Axis, at: i32, span: &Range<f32>) -> bool {
+    let (limit, side) = match axis {
+        Axis::X => (frame.width, frame.height),
+        Axis::Y => (frame.height, frame.width),
+    };
+    let from = span.start.max(0.0) as u32;
+    let to = (span.end.max(0.0) as u32).min(side);
+    if at < 1 || at as u32 >= limit || to <= from {
+        return false;
+    }
+    let inset = 8.min((to - from) / 4);
+    let (from, to, at) = (from + inset, to - inset, at as u32);
+    let pixel = |across, along| match axis {
+        Axis::X => frame.pixel_at(across, along),
+        Axis::Y => frame.pixel_at(along, across),
+    };
+    let step = ((to - from) / 256).max(1);
+    let (mut hits, mut total) = (0u32, 0u32);
+    for along in (from..to).step_by(step as usize) {
+        let (Some(a), Some(b)) = (pixel(at - 1, along), pixel(at, along)) else {
+            continue;
+        };
+        total += 1;
+        hits += u32::from((0..3).any(|c| a[c].abs_diff(b[c]) >= EDGE_DIFF));
+    }
+    hits * 10 >= total * 7
+}
+
+fn nearest_real_edge(frame: &RgbaFrame, axis: Axis, at: f32, span: Range<f32>) -> Option<f32> {
+    let at = at as i32;
+    (0..=EDGE_REACH)
+        .flat_map(|away| [at + away, at - away])
+        .find(|&edge| is_real_edge(frame, axis, edge, &span))
+        .map(|edge| edge as f32)
+}
+
+fn outer_edge(frame: &RgbaFrame, axis: Axis, at: f32, span: Range<f32>, outward: i32) -> f32 {
+    let Some(mut edge) = nearest_real_edge(frame, axis, at, span.clone()) else {
+        return at;
+    };
+    for _ in 0..2 {
+        let next = [1, 2]
+            .into_iter()
+            .map(|away| edge as i32 + away * outward)
+            .find(|&next| is_real_edge(frame, axis, next, &span));
+        match next {
+            Some(next) => edge = next as f32,
+            None => break,
+        }
+    }
+    let limit = match axis {
+        Axis::X => frame.width,
+        Axis::Y => frame.height,
+    } as f32;
+    match outward {
+        -1 if edge <= 2.0 => 0.0,
+        1 if edge >= limit - 2.0 => limit,
+        _ => edge,
+    }
+}
+
+fn fit_to_pixels(frame: &RgbaFrame, r: Rect) -> Rect {
+    let left = outer_edge(frame, Axis::X, r.x, r.y..r.bottom(), -1);
+    let right = outer_edge(frame, Axis::X, r.right(), r.y..r.bottom(), 1);
+    let top = outer_edge(frame, Axis::Y, r.y, r.x..r.right(), -1);
+    let bottom = outer_edge(frame, Axis::Y, r.bottom(), r.x..r.right(), 1);
+    Rect::new(left, top, right - left, bottom - top)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SnapMap {
     /// Detected boxes sorted smallest-area first (innermost UI cards before outer windows).
@@ -576,17 +676,17 @@ impl SnapMap {
         self.grid.is_some() || !self.boxes.is_empty()
     }
 
-    pub fn detect(frame: &RgbaFrame) -> Self {
-        let mut combined = detect_os_windows(frame.width, frame.height);
+    pub fn detect(frame: &RgbaFrame, desktop: Option<Rect>) -> Self {
+        let mut combined = detect_os_windows(desktop, frame.width, frame.height);
         let grid = EdgeGrid::from_frame(frame);
         let (extra_v, extra_h) = if let Some(ref g) = grid {
-            let (visual, gv, gh) = g.detect_global_boxes_and_edges();
+            let (visual, gv, gh) = g.detect_global_boxes_and_edges(frame);
             combined.extend(visual);
             (gv, gh)
         } else {
             (Vec::new(), Vec::new())
         };
-        build_snap_map(combined, extra_v, extra_h, grid, frame.width, frame.height)
+        build_snap_map(combined, extra_v, extra_h, grid, frame)
     }
 
     /// Return all detected boxes enclosing `p` (combining OS windows, global UI boxes,
@@ -642,32 +742,56 @@ fn build_snap_map(
     extra_v: Vec<f32>,
     extra_h: Vec<f32>,
     grid: Option<EdgeGrid>,
-    frame_w: u32,
-    frame_h: u32,
+    frame: &RgbaFrame,
 ) -> SnapMap {
-    let mut deduped = dedup_and_sort_boxes(combined, 8.0);
-    deduped.truncate(160);
-
-    let mut v_edges = vec![0.0, frame_w as f32];
-    let mut h_edges = vec![0.0, frame_h as f32];
-    v_edges.extend(extra_v);
-    h_edges.extend(extra_h);
-    for b in &deduped {
-        v_edges.push(b.rect.x);
-        v_edges.push(b.rect.right());
-        h_edges.push(b.rect.y);
-        h_edges.push(b.rect.bottom());
+    let mut boxes = dedup_and_sort_boxes(combined, 8.0);
+    drop_middle_ui_boxes(&mut boxes);
+    for found in &mut boxes {
+        found.fit_to(frame);
     }
 
-    let v_edges = merge_sorted_edges(v_edges, 4.0);
-    let h_edges = merge_sorted_edges(h_edges, 4.0);
+    let sides = |source: BoxSource, ends: fn(Rect) -> [f32; 2]| {
+        boxes
+            .iter()
+            .rev()
+            .filter(move |b| b.source == source)
+            .flat_map(move |b| ends(b.rect))
+    };
+    let edges = |size: u32, ends: fn(Rect) -> [f32; 2], lines: Vec<f32>| {
+        let exact = [0.0, size as f32]
+            .into_iter()
+            .chain(sides(BoxSource::Window, ends));
+        merge_edges(
+            exact.collect(),
+            sides(BoxSource::UiElement, ends).chain(lines),
+            4.0,
+        )
+    };
+    let v_edges = edges(frame.width, |r| [r.x, r.right()], extra_v);
+    let h_edges = edges(frame.height, |r| [r.y, r.bottom()], extra_h);
 
     SnapMap {
-        boxes: deduped,
+        boxes,
         v_edges,
         h_edges,
         grid,
     }
+}
+
+const SMALLEST_UI_BOXES: usize = 120;
+const LARGEST_UI_BOXES: usize = 40;
+
+fn drop_middle_ui_boxes(sorted: &mut Vec<DetectedBox>) {
+    let is_ui = |b: &DetectedBox| b.source == BoxSource::UiElement;
+    let total = sorted.iter().filter(|b| is_ui(b)).count();
+    let mut seen = 0;
+    sorted.retain(|b| {
+        if !is_ui(b) {
+            return true;
+        }
+        seen += 1;
+        seen <= SMALLEST_UI_BOXES || seen + LARGEST_UI_BOXES > total
+    });
 }
 
 fn boxes_similar(a: Rect, b: Rect, tol: f32) -> bool {
@@ -677,18 +801,16 @@ fn boxes_similar(a: Rect, b: Rect, tol: f32) -> bool {
         && (a.bottom() - b.bottom()).abs() <= tol
 }
 
-fn merge_sorted_edges(mut edges: Vec<f32>, tol: f32) -> Vec<f32> {
-    edges.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut out: Vec<f32> = Vec::with_capacity(edges.len());
-    for e in edges {
-        if let Some(last) = out.last_mut()
-            && (e - *last).abs() <= tol
-        {
-            continue;
+fn merge_edges(exact: Vec<f32>, detected: impl Iterator<Item = f32>, tol: f32) -> Vec<f32> {
+    let mut edges = exact;
+    for edge in detected {
+        if edges.iter().all(|kept| (kept - edge).abs() > tol) {
+            edges.push(edge);
         }
-        out.push(e);
     }
-    out
+    edges.sort_by(f32::total_cmp);
+    edges.dedup();
+    edges
 }
 
 fn nearest_edge(edges: &[f32], value: f32, threshold: f32) -> Option<f32> {
@@ -770,10 +892,11 @@ impl FrameMap {
 }
 
 #[cfg(target_os = "linux")]
-fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
+fn detect_os_windows(desktop: Option<Rect>, frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
     use std::process::Command;
 
-    let map = FrameMap::new(crate::capture::logical_desktop_bounds(), frame_w, frame_h);
+    let desktop = desktop.or_else(crate::capture::logical_desktop_bounds);
+    let map = FrameMap::new(desktop, frame_w, frame_h);
 
     if std::env::var_os("UMBRIEL_SOCKET").is_some()
         && let Ok(out) = Command::new("umbriel").args(["windows", "--json"]).output()
@@ -817,6 +940,7 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
                     rect,
                     label,
                     source: BoxSource::Window,
+                    fitted: false,
                 });
             }
         }
@@ -824,53 +948,10 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
     }
 
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-        && let Ok(out) = Command::new("hyprctl").args(["clients", "-j"]).output()
-        && out.status.success()
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-        && let Some(arr) = val.as_array()
+        && let Some(clients) = hyprctl("clients")
+        && let Some(monitors) = hyprctl("monitors")
     {
-        let mut boxes = Vec::new();
-        for w in arr {
-            let mapped = w.get("mapped").and_then(|v| v.as_bool()).unwrap_or(false);
-            let hidden = w.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !mapped || hidden {
-                continue;
-            }
-            let (Some(at), Some(size)) = (
-                w.get("at").and_then(|v| v.as_array()),
-                w.get("size").and_then(|v| v.as_array()),
-            ) else {
-                continue;
-            };
-            if at.len() < 2 || size.len() < 2 {
-                continue;
-            }
-            let (Some(x), Some(y), Some(width), Some(height)) = (
-                at[0].as_f64(),
-                at[1].as_f64(),
-                size[0].as_f64(),
-                size[1].as_f64(),
-            ) else {
-                continue;
-            };
-            if let Some(rect) = map.clip(x, y, width, height) {
-                let label = w
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .and_then(truncate_label)
-                    .or_else(|| {
-                        w.get("class")
-                            .and_then(|v| v.as_str())
-                            .and_then(truncate_label)
-                    });
-                boxes.push(DetectedBox {
-                    rect,
-                    label,
-                    source: BoxSource::Window,
-                });
-            }
-        }
-        return boxes;
+        return hyprland_boxes(&clients, &monitors, &map);
     }
 
     if std::env::var_os("SWAYSOCK").is_some()
@@ -884,6 +965,68 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
     }
 
     Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn hyprctl(what: &str) -> Option<Vec<serde_json::Value>> {
+    let out = std::process::Command::new("hyprctl")
+        .args([what, "-j"])
+        .output()
+        .ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_boxes(
+    clients: &[serde_json::Value],
+    monitors: &[serde_json::Value],
+    map: &FrameMap,
+) -> Vec<DetectedBox> {
+    let workspace_id = |v: &serde_json::Value, key: &str| v[key]["id"].as_i64();
+    let shown: Vec<i64> = monitors
+        .iter()
+        .filter_map(|m| {
+            workspace_id(m, "specialWorkspace")
+                .filter(|id| *id != 0)
+                .or_else(|| workspace_id(m, "activeWorkspace"))
+        })
+        .collect();
+    let is_shown = |w: &serde_json::Value| {
+        w["mapped"].as_bool() == Some(true)
+            && w["hidden"].as_bool() != Some(true)
+            && (w["pinned"].as_bool() == Some(true)
+                || workspace_id(w, "workspace").is_some_and(|id| shown.contains(&id)))
+    };
+    let is_fullscreen =
+        |w: &serde_json::Value| w["fullscreen"].as_i64() == Some(2) || w["fullscreen"] == true;
+    let covered: Vec<Option<i64>> = clients
+        .iter()
+        .filter(|w| is_shown(w) && is_fullscreen(w))
+        .map(|w| workspace_id(w, "workspace"))
+        .collect();
+
+    clients
+        .iter()
+        .filter(|w| is_shown(w))
+        .filter(|w| is_fullscreen(w) || !covered.contains(&workspace_id(w, "workspace")))
+        .filter_map(|w| {
+            let rect = map.clip(
+                w["at"][0].as_f64()?,
+                w["at"][1].as_f64()?,
+                w["size"][0].as_f64()?,
+                w["size"][1].as_f64()?,
+            )?;
+            let label = ["title", "class"]
+                .iter()
+                .find_map(|key| w[*key].as_str().and_then(truncate_label));
+            Some(DetectedBox {
+                rect,
+                label,
+                source: BoxSource::Window,
+                fitted: false,
+            })
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -928,6 +1071,7 @@ fn collect_sway_nodes(node: &serde_json::Value, map: &FrameMap, out: &mut Vec<De
             rect,
             label,
             source: BoxSource::Window,
+            fitted: false,
         });
     }
 
@@ -941,8 +1085,9 @@ fn collect_sway_nodes(node: &serde_json::Value, map: &FrameMap, out: &mut Vec<De
 }
 
 #[cfg(target_os = "windows")]
-fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
+fn detect_os_windows(desktop: Option<Rect>, frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
     use ::windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use ::windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use ::windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN,
@@ -950,6 +1095,7 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
     use ::windows::core::BOOL;
 
     struct Ctx {
+        origin: Point,
         frame_w: u32,
         frame_h: u32,
         out: Vec<DetectedBox>,
@@ -961,17 +1107,24 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
                 return BOOL(1);
             }
             let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_ok() {
+            let visible_part = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut r).cast(),
+                size_of::<RECT>() as u32,
+            );
+            if visible_part.is_ok() || GetWindowRect(hwnd, &mut r).is_ok() {
                 let ctx = &mut *(lparam.0 as *mut Ctx);
                 let w = (r.right - r.left) as f32;
                 let h = (r.bottom - r.top) as f32;
-                let x = (r.left - GetSystemMetrics(SM_XVIRTUALSCREEN)) as f32;
-                let y = (r.top - GetSystemMetrics(SM_YVIRTUALSCREEN)) as f32;
+                let x = r.left as f32 - ctx.origin.x;
+                let y = r.top as f32 - ctx.origin.y;
                 if let Some(rect) = clip_rect_to_frame(x, y, w, h, ctx.frame_w, ctx.frame_h) {
                     ctx.out.push(DetectedBox {
                         rect,
                         label: None,
                         source: BoxSource::Window,
+                        fitted: false,
                     });
                 }
             }
@@ -979,7 +1132,17 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
         }
     }
 
+    let origin = desktop.map_or_else(
+        || unsafe {
+            Point::new(
+                GetSystemMetrics(SM_XVIRTUALSCREEN) as f32,
+                GetSystemMetrics(SM_YVIRTUALSCREEN) as f32,
+            )
+        },
+        |area| Point::new(area.x, area.y),
+    );
     let mut ctx = Ctx {
+        origin,
         frame_w,
         frame_h,
         out: Vec::new(),
@@ -991,7 +1154,7 @@ fn detect_os_windows(frame_w: u32, frame_h: u32) -> Vec<DetectedBox> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn detect_os_windows(_frame_w: u32, _frame_h: u32) -> Vec<DetectedBox> {
+fn detect_os_windows(_desktop: Option<Rect>, _frame_w: u32, _frame_h: u32) -> Vec<DetectedBox> {
     Vec::new()
 }
 
@@ -1013,7 +1176,7 @@ pub fn detect_visual_boxes(frame: &RgbaFrame) -> Vec<DetectedBox> {
     let Some(grid) = EdgeGrid::from_frame(frame) else {
         return Vec::new();
     };
-    let (boxes, _, _) = grid.detect_global_boxes_and_edges();
+    let (boxes, _, _) = grid.detect_global_boxes_and_edges(frame);
     boxes
 }
 
@@ -1164,6 +1327,31 @@ mod tests {
             && (b.rect.h - h).abs() <= tol
     }
 
+    fn window(rect: Rect) -> DetectedBox {
+        DetectedBox {
+            rect,
+            label: None,
+            source: BoxSource::Window,
+            fitted: false,
+        }
+    }
+
+    fn snap_map(frame: &RgbaFrame, windows: Vec<DetectedBox>) -> SnapMap {
+        let grid = EdgeGrid::from_frame(frame);
+        let (visual, gv, gh) = grid.as_ref().unwrap().detect_global_boxes_and_edges(frame);
+        let mut combined = windows;
+        combined.extend(visual);
+        build_snap_map(combined, gv, gh, grid, frame)
+    }
+
+    fn fitted_boxes_at(map: &SnapMap, frame: &RgbaFrame, p: Point) -> Vec<DetectedBox> {
+        let mut boxes = map.boxes_at(p);
+        for found in &mut boxes {
+            found.fit_to(frame);
+        }
+        boxes
+    }
+
     #[test]
     fn visual_detector_finds_nested_boxes() {
         let mut frame = RgbaFrame::new_filled(400, 300, ColorRgba::rgb(16, 16, 20));
@@ -1188,25 +1376,18 @@ mod tests {
 
         let boxes = detect_visual_boxes(&frame);
         let grid = EdgeGrid::from_frame(&frame);
-        let map = build_snap_map(
-            boxes,
-            Vec::new(),
-            Vec::new(),
-            grid,
-            frame.width,
-            frame.height,
-        );
-        let under = map.boxes_at(Point::new(120.0, 110.0));
+        let map = build_snap_map(boxes, Vec::new(), Vec::new(), grid, &frame);
+        let under = fitted_boxes_at(&map, &frame, Point::new(120.0, 110.0));
         assert!(
             under
                 .iter()
-                .any(|b| approx_box(b, 40.0, 30.0, 320.0, 220.0, 6.0)),
+                .any(|b| approx_box(b, 40.0, 30.0, 320.0, 220.0, 0.0)),
             "outer box not found in {under:?}"
         );
         assert!(
             under
                 .iter()
-                .any(|b| approx_box(b, 80.0, 70.0, 140.0, 100.0, 6.0)),
+                .any(|b| approx_box(b, 80.0, 70.0, 140.0, 100.0, 0.0)),
             "inner box not found in {under:?}"
         );
         assert!(under.len() >= 2);
@@ -1238,20 +1419,20 @@ mod tests {
         );
 
         let grid = EdgeGrid::from_frame(&frame);
-        let (visual, gv, gh) = grid.as_ref().unwrap().detect_global_boxes_and_edges();
-        let map = build_snap_map(visual, gv, gh, grid, frame.width, frame.height);
-        let under = map.boxes_at(Point::new(350.0, 260.0));
+        let (visual, gv, gh) = grid.as_ref().unwrap().detect_global_boxes_and_edges(&frame);
+        let map = build_snap_map(visual, gv, gh, grid, &frame);
+        let under = fitted_boxes_at(&map, &frame, Point::new(350.0, 260.0));
 
         assert!(
             under
                 .iter()
-                .any(|b| approx_box(b, 241.0, 211.0, 440.0, 120.0, 8.0)),
+                .any(|b| approx_box(b, 241.0, 211.0, 440.0, 120.0, 0.0)),
             "inner dark-mode card not found in {under:?}"
         );
         assert!(
             under
                 .iter()
-                .any(|b| approx_box(b, 201.0, 151.0, 520.0, 340.0, 8.0)),
+                .any(|b| approx_box(b, 201.0, 151.0, 520.0, 340.0, 0.0)),
             "settings panel not found in {under:?}"
         );
         assert!(under[0].rect.w * under[0].rect.h < under[1].rect.w * under[1].rect.h);
@@ -1271,28 +1452,21 @@ mod tests {
         draw_vline(&mut frame, 220, 70, 581, border);
 
         let grid = EdgeGrid::from_frame(&frame);
-        let map = build_snap_map(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            grid,
-            frame.width,
-            frame.height,
-        );
+        let map = build_snap_map(Vec::new(), Vec::new(), Vec::new(), grid, &frame);
 
-        let sidebar = map.boxes_at(Point::new(100.0, 250.0));
+        let sidebar = fitted_boxes_at(&map, &frame, Point::new(100.0, 250.0));
         assert!(
             sidebar
                 .iter()
-                .any(|b| approx_box(b, 20.0, 70.0, 200.0, 510.0, 6.0)),
+                .any(|b| approx_box(b, 20.0, 70.0, 201.0, 511.0, 0.0)),
             "sidebar split pane not found in {sidebar:?}"
         );
 
-        let main_pane = map.boxes_at(Point::new(500.0, 300.0));
+        let main_pane = fitted_boxes_at(&map, &frame, Point::new(500.0, 300.0));
         assert!(
             main_pane
                 .iter()
-                .any(|b| approx_box(b, 220.0, 70.0, 560.0, 510.0, 6.0)),
+                .any(|b| approx_box(b, 220.0, 70.0, 561.0, 511.0, 0.0)),
             "main split pane not found in {main_pane:?}"
         );
     }
@@ -1324,5 +1498,215 @@ mod tests {
             same.clip(10.0, 20.0, 100.0, 100.0),
             Some(Rect::new(10.0, 20.0, 100.0, 100.0))
         );
+    }
+
+    #[test]
+    fn snapped_boxes_have_the_exact_drawn_size() {
+        let mut frame = RgbaFrame::new_filled(2560, 1440, ColorRgba::rgb(18, 18, 21));
+        let panels = [
+            (101u32, 100u32, 400u32, 300u32),
+            (560, 121, 333, 251),
+            (1000, 150, 601, 402),
+            (1700, 139, 500, 347),
+            (200, 700, 777, 505),
+        ];
+        for (x, y, w, h) in panels {
+            draw_bordered_rect(
+                &mut frame,
+                x,
+                y,
+                w,
+                h,
+                ColorRgba::rgb(28, 28, 34),
+                ColorRgba::rgb(80, 80, 92),
+            );
+        }
+
+        let map = snap_map(&frame, Vec::new());
+        for (x, y, w, h) in panels {
+            let center = Point::new(x as f32 + w as f32 / 2.0, y as f32 + h as f32 / 2.0);
+            let inside = fitted_boxes_at(&map, &frame, center);
+            assert!(
+                inside
+                    .iter()
+                    .any(|b| approx_box(b, x as f32, y as f32, w as f32, h as f32, 0.0)),
+                "panel {x},{y},{w},{h} not found in {inside:?}"
+            );
+            assert_eq!(map.snap_x(x as f32 - 3.0, 8.0), Some(x as f32));
+            assert_eq!(map.snap_x((x + w) as f32 + 3.0, 8.0), Some((x + w) as f32));
+            assert_eq!(map.snap_y(y as f32 - 3.0, 8.0), Some(y as f32));
+            assert_eq!(map.snap_y((y + h) as f32 + 3.0, 8.0), Some((y + h) as f32));
+        }
+    }
+
+    #[test]
+    fn boxes_that_touch_the_screen_edge_keep_their_border() {
+        let mut frame = RgbaFrame::new_filled(2560, 1440, ColorRgba::rgb(18, 18, 21));
+        let panels = [(1280u32, 0u32, 1280u32, 1440u32), (0, 100, 500, 400)];
+        for (x, y, w, h) in panels {
+            draw_bordered_rect(
+                &mut frame,
+                x,
+                y,
+                w,
+                h,
+                ColorRgba::rgb(28, 28, 34),
+                ColorRgba::rgb(80, 80, 92),
+            );
+        }
+
+        let map = snap_map(&frame, Vec::new());
+        for (x, y, w, h) in panels {
+            let center = Point::new(x as f32 + w as f32 / 2.0, y as f32 + h as f32 / 2.0);
+            let inside = fitted_boxes_at(&map, &frame, center);
+            assert!(
+                inside
+                    .iter()
+                    .any(|b| approx_box(b, x as f32, y as f32, w as f32, h as f32, 0.0)),
+                "panel {x},{y},{w},{h} not found in {inside:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gaps_between_cards_stay_outside_the_box() {
+        let mut frame = RgbaFrame::new_filled(1600, 900, ColorRgba::rgb(18, 18, 21));
+        draw_bordered_rect(
+            &mut frame,
+            100,
+            100,
+            300,
+            200,
+            ColorRgba::rgb(28, 28, 34),
+            ColorRgba::rgb(80, 80, 92),
+        );
+        draw_bordered_rect(
+            &mut frame,
+            404,
+            100,
+            300,
+            200,
+            ColorRgba::rgb(28, 28, 34),
+            ColorRgba::rgb(80, 80, 92),
+        );
+
+        let map = snap_map(&frame, Vec::new());
+        let left = fitted_boxes_at(&map, &frame, Point::new(250.0, 200.0));
+        assert!(
+            left.iter()
+                .any(|b| approx_box(b, 100.0, 100.0, 300.0, 200.0, 0.0)),
+            "left card not found in {left:?}"
+        );
+        let right = fitted_boxes_at(&map, &frame, Point::new(550.0, 200.0));
+        assert!(
+            right
+                .iter()
+                .any(|b| approx_box(b, 404.0, 100.0, 300.0, 200.0, 0.0)),
+            "right card not found in {right:?}"
+        );
+    }
+
+    #[test]
+    fn window_and_screen_edges_win_over_detected_ones() {
+        assert_eq!(
+            merge_edges(
+                vec![0.0, 2560.0, 1203.0],
+                [1201.0, 2557.0, 700.0].into_iter(),
+                4.0
+            ),
+            vec![0.0, 700.0, 1203.0, 2560.0]
+        );
+    }
+
+    #[test]
+    fn busy_pages_keep_the_window_box() {
+        let mut frame = RgbaFrame::new_filled(1400, 1000, ColorRgba::rgb(18, 18, 21));
+        draw_bordered_rect(
+            &mut frame,
+            20,
+            20,
+            1360,
+            960,
+            ColorRgba::rgb(28, 28, 34),
+            ColorRgba::rgb(110, 110, 128),
+        );
+        for row in 0..12 {
+            for col in 0..14 {
+                draw_bordered_rect(
+                    &mut frame,
+                    40 + col * 94,
+                    40 + row * 76,
+                    80,
+                    60,
+                    ColorRgba::rgb(46, 46, 56),
+                    ColorRgba::rgb(180, 180, 200),
+                );
+            }
+        }
+
+        for windows in [
+            vec![window(Rect::new(20.0, 20.0, 1360.0, 960.0))],
+            Vec::new(),
+        ] {
+            let map = snap_map(&frame, windows);
+            assert!(
+                map.boxes
+                    .iter()
+                    .any(|b| approx_box(b, 20.0, 20.0, 1360.0, 960.0, 0.0)),
+                "window box missing from {:?}",
+                map.boxes
+            );
+            let inside = fitted_boxes_at(&map, &frame, Point::new(80.0, 70.0));
+            assert!(
+                inside
+                    .iter()
+                    .any(|b| approx_box(b, 20.0, 20.0, 1360.0, 960.0, 0.0)),
+                "window box missing from {inside:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprland_boxes_skip_windows_on_hidden_workspaces() {
+        let monitors = vec![
+            serde_json::json!({"activeWorkspace": {"id": 1}, "specialWorkspace": {"id": 0}}),
+            serde_json::json!({"activeWorkspace": {"id": 2}, "specialWorkspace": {"id": -98}}),
+        ];
+        let client = |title: &str, workspace: i64, x: i32, pinned: bool, fullscreen: i32| {
+            serde_json::json!({
+                "title": title,
+                "mapped": true,
+                "hidden": false,
+                "at": [x, 0],
+                "size": [100, 100],
+                "workspace": {"id": workspace},
+                "pinned": pinned,
+                "fullscreen": fullscreen,
+            })
+        };
+        let names = |clients: &[serde_json::Value]| -> Vec<String> {
+            hyprland_boxes(clients, &monitors, &FrameMap::new(None, 1000, 400))
+                .into_iter()
+                .map(|b| b.label.unwrap())
+                .collect()
+        };
+
+        let first = names(&[
+            client("shown", 1, 0, false, 0),
+            client("other", 3, 100, false, 0),
+            client("under special", 2, 200, false, 0),
+            client("special", -98, 300, false, 0),
+            client("pinned", 3, 400, true, 0),
+        ]);
+        assert_eq!(first, vec!["shown", "special", "pinned"]);
+
+        let second = names(&[
+            client("behind", 1, 0, false, 0),
+            client("movie", 1, 0, false, 2),
+            client("maximized", -98, 0, false, 1),
+            client("beside", -98, 100, false, 0),
+        ]);
+        assert_eq!(second, vec!["movie", "maximized", "beside"]);
     }
 }

@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod app;
 mod bars;
 mod canvas;
@@ -162,6 +164,8 @@ fn notify(title: &str, body: &str) {
 fn fail(message: &str) -> ! {
     eprintln!("{message}");
     notify("Screenshot failed", message);
+    #[cfg(windows)]
+    reticle_core::show_error_box(message);
     std::process::exit(1);
 }
 
@@ -188,6 +192,9 @@ fn print_help() {
 }
 
 fn main() {
+    #[cfg(windows)]
+    reticle_core::attach_parent_console();
+
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let opts = match parse_args(&raw_args) {
         Ok(o) => o,
@@ -253,6 +260,12 @@ fn main() {
         record(desktop, format);
     }
 
+    let focused = if opts.full || opts.input_file.is_some() {
+        None
+    } else {
+        capture::capture_focused_monitor()
+    };
+    let (focused_frame, monitor) = focused.unzip();
     let frame = match &opts.input_file {
         Some(path) => match capture::load_image_file(path) {
             Ok(f) => f,
@@ -261,16 +274,9 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        None => match capture::capture_screen() {
-            Ok(f) => f,
-            Err(err) => {
-                if opts.full && (opts.copy || opts.save) {
-                    fail(&format!("capture failed: {err}"));
-                }
-                eprintln!("capture failed: {err}");
-                std::process::exit(1);
-            }
-        },
+        None => focused_frame.unwrap_or_else(|| {
+            capture::capture_screen().unwrap_or_else(|err| fail(&format!("capture failed: {err}")))
+        }),
     };
 
     // Headless mode for `--full --copy` / `--full --save`.
@@ -282,6 +288,10 @@ fn main() {
         let mut saved = None;
         if opts.save {
             let cfg = Config::load();
+            if let Some(message) = cfg.damage_message() {
+                eprintln!("{message}");
+                notify("Reticle", &message);
+            }
             match output::save_png(&png, &cfg.effective_save_dir(), opts.save_path.as_deref()) {
                 Ok(path) => {
                     println!("{}", path.display());
@@ -311,20 +321,21 @@ fn main() {
     let fullscreen = opts.input_file.is_none();
     let initial_crop = (opts.full || opts.input_file.is_some()).then(|| frame.full_rect());
     let (w, h) = (frame.width, frame.height);
+    let area = monitor.as_ref().map(|monitor| monitor.area);
 
     app::store_launch_context(LaunchContext {
         frame: Arc::new(frame),
         initial_crop,
         save_path: opts.save_path,
         is_overlay: fullscreen,
+        monitor,
         record: opts.record.then_some(format),
     });
 
     #[cfg(target_os = "linux")]
     if fullscreen && capture::supports_layer_shell() {
         if let Err(err) = app::run_layer_shell() {
-            eprintln!("layer-shell overlay error: {err}");
-            std::process::exit(1);
+            fail(&format!("layer-shell overlay error: {err}"));
         }
         return;
     }
@@ -333,12 +344,11 @@ fn main() {
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
-        .window(app::window_settings(fullscreen, w, h))
+        .window(app::window_settings(fullscreen, w, h, area))
         .antialiasing(true)
         .run()
     {
-        eprintln!("reticle error: {err}");
-        std::process::exit(1);
+        fail(&format!("reticle error: {err}"));
     }
 }
 

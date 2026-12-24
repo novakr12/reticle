@@ -6,7 +6,7 @@ use iced::keyboard::{self, Key};
 use iced::mouse;
 use iced::widget::canvas::{self, Event, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Point as IcedPoint, Rectangle, Renderer, Size, Theme};
-use reticle_core::annotations::{Annotation, AnnotationKind, Document, ToolKind};
+use reticle_core::annotations::{Annotation, AnnotationKind, Document, ToolKind, hiding_strength};
 use reticle_core::detect::{DetectedBox, SnapMap};
 use reticle_core::shapes::{Outline, Shape, annotation_shapes};
 use reticle_core::{ColorRgba, Point, Rect, RgbaFrame};
@@ -230,11 +230,11 @@ impl ReticleCanvas<'_> {
             },
             ToolKind::Pixelate => AnnotationKind::Pixelate {
                 rect: area,
-                block_size: (self.stroke_width * 2.5).round().max(8.0) as u32,
+                block_size: hiding_strength(area, self.stroke_width),
             },
             ToolKind::Blur => AnnotationKind::Blur {
                 rect: area,
-                radius: (self.stroke_width * 2.2).round().max(6.0) as u32,
+                radius: hiding_strength(area, self.stroke_width),
             },
             ToolKind::Censor => AnnotationKind::Censor { rect: area },
             _ => return None,
@@ -267,12 +267,7 @@ impl ReticleCanvas<'_> {
             Some(kind) => draw_shapes(
                 frame,
                 tf,
-                &annotation_shapes(
-                    &kind,
-                    self.active_color,
-                    self.stroke_width,
-                    screen_text_width,
-                ),
+                &annotation_shapes(&kind, self.active_color, self.stroke_width),
                 0.0,
                 0.0,
             ),
@@ -299,12 +294,18 @@ impl ReticleCanvas<'_> {
         {
             state.hover_depth = 0;
         }
-        state.last_hover_box = if state.cached_hover_boxes.is_empty() {
-            None
-        } else {
-            let idx = state.hover_depth.min(state.cached_hover_boxes.len() - 1);
-            Some(state.cached_hover_boxes[idx].rect)
-        };
+        self.pick_hover_box(state);
+    }
+
+    fn pick_hover_box(&self, state: &mut CanvasState) {
+        let last = state.cached_hover_boxes.len().saturating_sub(1);
+        let picked = state
+            .cached_hover_boxes
+            .get_mut(state.hover_depth.min(last));
+        state.last_hover_box = picked.map(|found| {
+            found.fit_to(self.base_frame);
+            found.rect
+        });
     }
 
     fn hovered_box_from_slice<'b>(
@@ -412,7 +413,7 @@ impl ReticleCanvas<'_> {
                 };
                 if y > 0.0 {
                     state.hover_depth = (state.hover_depth + 1).min(len - 1);
-                    state.last_hover_box = Some(state.cached_hover_boxes[state.hover_depth].rect);
+                    self.pick_hover_box(state);
                     return Some(
                         self.sync_hover_report(state)
                             .unwrap_or_else(canvas::Action::request_redraw)
@@ -420,7 +421,7 @@ impl ReticleCanvas<'_> {
                     );
                 } else if y < 0.0 {
                     state.hover_depth = state.hover_depth.saturating_sub(1);
-                    state.last_hover_box = Some(state.cached_hover_boxes[state.hover_depth].rect);
+                    self.pick_hover_box(state);
                     return Some(
                         self.sync_hover_report(state)
                             .unwrap_or_else(canvas::Action::request_redraw)
@@ -644,6 +645,9 @@ impl ReticleCanvas<'_> {
         }
 
         match self.active_tool {
+            ToolKind::Callout | ToolKind::Text | ToolKind::Freehand if !crop.contains(img_pt) => {
+                None
+            }
             ToolKind::Select => {
                 if let Some(id) = self.doc.hit_test_topmost(img_pt, 6.0 / tf.scale) {
                     state.drag = Some(DragState::MovingAnnotation {
@@ -811,10 +815,19 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
         {
             return Some(action);
         }
+        if let Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = event {
+            return self.on_left_release(state);
+        }
 
         let tf =
             ViewportTransform::fit(bounds.size(), self.base_frame.width, self.base_frame.height);
-        let cursor_pos = cursor.position_in(bounds)?;
+        let dragging =
+            state.drag.is_some() && matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }));
+        let cursor_pos = if dragging {
+            cursor.land().position_from(bounds.position())?
+        } else {
+            cursor.position_in(bounds)?
+        };
         let img_pt = tf.to_image(cursor_pos);
         let Event::Mouse(event) = event else {
             return None;
@@ -832,7 +845,6 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 self.on_left_press(state, tf, cursor_pos, img_pt)
             }
-            mouse::Event::ButtonReleased(mouse::Button::Left) => self.on_left_release(state),
             _ => None,
         }
     }
@@ -860,7 +872,8 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
             Some(DragState::ResizingCrop { current, .. })
             | Some(DragState::MovingCrop { current, .. }) => Some(*current),
             _ => self.doc.crop,
-        };
+        }
+        .map(Rect::to_whole_pixels);
 
         let dim = Color::from_rgba8(0, 0, 0, 0.56);
         if let Some(crop) = preview_crop {
@@ -962,7 +975,7 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
         } else if let Some(hover) = state.last_hover_img
             && self.snap_enabled
             && !state.alt_down
-            && let Some((idx, total, cand)) = {
+            && let Some((idx, total, mut cand)) = {
                 if state.cached_snap_ready == self.snap_map.has_data() {
                     self.hovered_box_from_slice(state, &state.cached_hover_boxes)
                         .map(|(i, t, b)| (i, t, b.clone()))
@@ -973,6 +986,7 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                 }
             }
         {
+            cand.fit_to(self.base_frame);
             let draw_rect = self.hover_box_anim.unwrap_or(cand.rect);
             let sr = tf.to_screen_rect(draw_rect);
             fill_dim_around(&mut frame, full_img, sr, Color::from_rgba8(0, 0, 0, 0.44));
@@ -991,11 +1005,8 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                     .with_width(1.4),
             );
 
-            let dims = format!(
-                "{} × {}",
-                cand.rect.w.round() as u32,
-                cand.rect.h.round() as u32
-            );
+            let target = cand.rect.to_whole_pixels();
+            let dims = format!("{} × {}", target.w as u32, target.h as u32);
             let label = match (&cand.label, total > 1) {
                 (Some(name), true) => format!("{dims} · {name} · {}/{total}", idx + 1),
                 (Some(name), false) => format!("{dims} · {name}"),
@@ -1279,13 +1290,9 @@ fn draw_crop_chrome(
     }
 
     let label = if beautify {
-        format!(
-            "{} × {} · Frame",
-            crop.w.round() as u32,
-            crop.h.round() as u32
-        )
+        format!("{} × {} · Frame", crop.w as u32, crop.h as u32)
     } else {
-        format!("{} × {}", crop.w.round() as u32, crop.h.round() as u32)
+        format!("{} × {}", crop.w as u32, crop.h as u32)
     };
     let pill_w = (label.chars().count() as f32 * 6.8 + 16.0).max(62.0);
     let pill_h = 22.0;
@@ -1357,7 +1364,7 @@ fn draw_canvas_annotation(
         _ => draw_shapes(
             frame,
             tf,
-            &annotation_shapes(&ann.kind, ann.color, ann.stroke, screen_text_width),
+            &annotation_shapes(&ann.kind, ann.color, ann.stroke),
             dx,
             dy,
         ),
@@ -1446,6 +1453,10 @@ fn draw_shapes(frame: &mut Frame, tf: ViewportTransform, shapes: &[Shape], dx: f
                     position: place(*at),
                     color: Color::WHITE,
                     size: (size * tf.scale).into(),
+                    font: Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    },
                     ..Text::default()
                 };
                 if *centered {
@@ -1456,10 +1467,6 @@ fn draw_shapes(frame: &mut Frame, tf: ViewportTransform, shapes: &[Shape], dx: f
             }
         }
     }
-}
-
-fn screen_text_width(text: &str, font_size: f32) -> f32 {
-    (text.chars().count() as f32 * font_size * 0.58).max(14.0)
 }
 
 fn draw_loupe(
@@ -1642,6 +1649,195 @@ fn constrain_angle_45(start: Point, current: Point) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reticle_core::detect::BoxSource;
+
+    fn send(
+        tool: ToolKind,
+        crop: Rect,
+        state: &mut CanvasState,
+        event: mouse::Event,
+        cursor: mouse::Cursor,
+    ) -> Option<Message> {
+        let frame = Arc::new(RgbaFrame::new_filled(400, 300, ColorRgba::BLACK));
+        let doc = Document::new(Some(crop));
+        send_over(
+            &frame,
+            &SnapMap::default(),
+            &doc,
+            tool,
+            state,
+            event,
+            cursor,
+        )
+    }
+
+    fn send_over(
+        base_frame: &Arc<RgbaFrame>,
+        snap_map: &SnapMap,
+        doc: &Document,
+        tool: ToolKind,
+        state: &mut CanvasState,
+        event: mouse::Event,
+        cursor: mouse::Cursor,
+    ) -> Option<Message> {
+        let program = ReticleCanvas {
+            base_frame,
+            snap_map,
+            snap_enabled: true,
+            doc,
+            active_tool: tool,
+            active_color: ColorRgba::RED,
+            stroke_width: 4.0,
+            selected_annotation: None,
+            pending_text_pos: None,
+            beautify: false,
+            frame_radius: 12.0,
+            hover_box_anim: None,
+            bars_hidden: false,
+        };
+        let bounds = Rectangle::with_size(Size::new(400.0, 300.0));
+        canvas::Program::update(&program, state, &Event::Mouse(event), bounds, cursor)
+            .and_then(|action| action.into_inner().0)
+    }
+
+    #[test]
+    fn releasing_over_a_button_or_outside_ends_the_drag() {
+        for cursor in [
+            mouse::Cursor::Unavailable,
+            mouse::Cursor::Available(IcedPoint::new(900.0, 100.0)),
+        ] {
+            let mut state = CanvasState {
+                drag: Some(DragState::DrawingShape {
+                    start: Point::new(10.0, 10.0),
+                    current: Point::new(80.0, 60.0),
+                }),
+                ..CanvasState::default()
+            };
+            let message = send(
+                ToolKind::Censor,
+                Rect::new(0.0, 0.0, 400.0, 300.0),
+                &mut state,
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+                cursor,
+            );
+            assert!(matches!(
+                message,
+                Some(Message::AddAnnotation(AnnotationKind::Censor { rect }))
+                    if rect == Rect::new(10.0, 10.0, 70.0, 50.0)
+            ));
+            assert!(state.drag.is_none());
+        }
+    }
+
+    #[test]
+    fn drag_follows_the_pointer_over_a_bar_and_past_the_edge() {
+        for (cursor, end) in [
+            (
+                mouse::Cursor::Levitating(IcedPoint::new(200.0, 290.0)),
+                Point::new(200.0, 290.0),
+            ),
+            (
+                mouse::Cursor::Available(IcedPoint::new(900.0, 100.0)),
+                Point::new(400.0, 100.0),
+            ),
+        ] {
+            let start = Point::new(10.0, 10.0);
+            let mut state = CanvasState {
+                drag: Some(DragState::DrawingShape {
+                    start,
+                    current: Point::new(80.0, 60.0),
+                }),
+                ..CanvasState::default()
+            };
+            let mut send_censor = |event| {
+                send(
+                    ToolKind::Censor,
+                    Rect::new(0.0, 0.0, 400.0, 300.0),
+                    &mut state,
+                    event,
+                    cursor,
+                )
+            };
+            let position = cursor.land().position().unwrap();
+            send_censor(mouse::Event::CursorMoved { position });
+            let message = send_censor(mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert!(matches!(
+                message,
+                Some(Message::AddAnnotation(AnnotationKind::Censor { rect }))
+                    if rect == Rect::from_points(start, end)
+            ));
+        }
+    }
+
+    #[test]
+    fn the_hovered_box_is_fitted_to_the_picture() {
+        let mut frame = RgbaFrame::new_filled(400, 300, ColorRgba::BLACK);
+        let cards = [
+            Rect::new(51.0, 41.0, 300.0, 220.0),
+            Rect::new(101.0, 91.0, 120.0, 80.0),
+        ];
+        for (card, shade) in cards.iter().zip([90, 180]) {
+            for y in card.y as usize..card.bottom() as usize {
+                for x in card.x as usize..card.right() as usize {
+                    let at = (y * 400 + x) * 4;
+                    frame.pixels[at..at + 3].fill(shade);
+                }
+            }
+        }
+        let mut snap_map = SnapMap::default();
+        snap_map.boxes = [cards[1], cards[0]]
+            .map(|card| DetectedBox {
+                rect: card.translate(2.0, 2.0),
+                label: None,
+                source: BoxSource::UiElement,
+                fitted: false,
+            })
+            .into();
+
+        let frame = Arc::new(frame);
+        let doc = Document::new(None);
+        let position = IcedPoint::new(150.0, 120.0);
+        let mut state = CanvasState::default();
+        let mut hovered_after = |event| {
+            send_over(
+                &frame,
+                &snap_map,
+                &doc,
+                ToolKind::Select,
+                &mut state,
+                event,
+                mouse::Cursor::Available(position),
+            );
+            state.last_reported_hover_box
+        };
+        let wheel_up = mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        };
+        assert_eq!(
+            hovered_after(mouse::Event::CursorMoved { position }),
+            Some(cards[1])
+        );
+        assert_eq!(hovered_after(wheel_up), Some(cards[0]));
+    }
+
+    #[test]
+    fn clicks_outside_the_selection_add_nothing() {
+        for tool in [ToolKind::Callout, ToolKind::Text, ToolKind::Freehand] {
+            let reacts_at = |x, y| {
+                let mut state = CanvasState::default();
+                let message = send(
+                    tool,
+                    Rect::new(100.0, 100.0, 100.0, 100.0),
+                    &mut state,
+                    mouse::Event::ButtonPressed(mouse::Button::Left),
+                    mouse::Cursor::Available(IcedPoint::new(x, y)),
+                );
+                message.is_some() || state.drag.is_some()
+            };
+            assert!(!reacts_at(20.0, 20.0), "{tool:?}");
+            assert!(reacts_at(150.0, 150.0), "{tool:?}");
+        }
+    }
 
     #[test]
     fn constrain_square_matches_max_axis() {

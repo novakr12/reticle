@@ -45,6 +45,8 @@ pub struct Config {
     pub after_save: Vec<String>,
     pub record_quality: Quality,
     pub record_fps: u32,
+    #[serde(skip)]
+    pub damaged_file: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -61,6 +63,7 @@ impl Default for Config {
             after_save: Vec::new(),
             record_quality: Quality::Medium,
             record_fps: 60,
+            damaged_file: None,
         }
     }
 }
@@ -85,6 +88,14 @@ pub fn default_screenshots_dir() -> PathBuf {
     }
 }
 
+fn unused_backup_path(path: &Path) -> PathBuf {
+    let first = path.with_extension("json.corrupt");
+    std::iter::once(first)
+        .chain((2..).map(|n| path.with_extension(format!("json.corrupt{n}"))))
+        .find(|candidate| !candidate.exists())
+        .expect("a free backup name")
+}
+
 impl Config {
     pub fn load() -> Self {
         Self::load_from(&config_path())
@@ -95,9 +106,20 @@ impl Config {
             return Self::default();
         };
         serde_json::from_slice(&raw).unwrap_or_else(|_| {
-            let _ = fs::rename(path, path.with_extension("json.corrupt"));
-            Self::default()
+            let backup = unused_backup_path(path);
+            let moved = fs::rename(path, &backup).is_ok();
+            Self {
+                damaged_file: Some(if moved { backup } else { path.to_path_buf() }),
+                ..Self::default()
+            }
         })
+    }
+
+    pub fn damage_message(&self) -> Option<String> {
+        let name = self.damaged_file.as_ref()?.file_name()?.to_string_lossy();
+        Some(format!(
+            "Settings were damaged, using defaults. Kept as {name}"
+        ))
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -147,21 +169,32 @@ mod tests {
             ],
             record_quality: Quality::High,
             record_fps: 30,
+            damaged_file: None,
         };
         cfg.save_to(&path).expect("save config");
         let loaded = Config::load_from(&path);
         let _ = fs::remove_file(&path);
         assert_eq!(loaded, cfg);
 
-        fs::write(&path, "{ damaged").expect("write damaged config");
-        assert_eq!(Config::load_from(&path), Config::default());
-        let backup = path.with_extension("json.corrupt");
-        assert_eq!(
-            fs::read_to_string(&backup).expect("read backup"),
-            "{ damaged"
-        );
-        assert!(!path.exists());
-        let _ = fs::remove_file(&backup);
+        for (content, extension) in [("{ damaged", "json.corrupt"), ("[ again", "json.corrupt2")] {
+            fs::write(&path, content).expect("write damaged config");
+            let backup = path.with_extension(extension);
+            let loaded = Config::load_from(&path);
+            assert_eq!(loaded.damaged_file.as_ref(), Some(&backup));
+            assert!(
+                loaded
+                    .damage_message()
+                    .is_some_and(|m| m.ends_with(extension))
+            );
+            assert_eq!(loaded.after_save, Config::default().after_save);
+            assert!(!path.exists());
+        }
+        for (content, extension) in [("{ damaged", "json.corrupt"), ("[ again", "json.corrupt2")] {
+            let backup = path.with_extension(extension);
+            assert_eq!(fs::read_to_string(&backup).expect("read backup"), content);
+            let _ = fs::remove_file(&backup);
+        }
+        assert_eq!(Config::default().damage_message(), None);
 
         let partial: Config =
             serde_json::from_str(r#"{"beautify_frame":true}"#).expect("parse partial");

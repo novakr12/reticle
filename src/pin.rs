@@ -106,6 +106,12 @@ impl PinApp {
         let frame = take_pin_context();
         let handle = image::Handle::from_rgba(frame.width, frame.height, frame.pixels.clone());
         let base_size = compute_initial_size(frame.width, frame.height);
+        let config = Config::load();
+        let toast = config.damage_message().map(|text| Toast {
+            text,
+            is_error: true,
+            expires_at: Instant::now() + Duration::from_secs(10),
+        });
         (
             Self {
                 frame,
@@ -115,8 +121,8 @@ impl PinApp {
                 opacity: 1.0,
                 hovered: false,
                 shift_down: false,
-                toast: None,
-                config: Config::load(),
+                toast,
+                config,
                 busy: false,
             },
             Task::none(),

@@ -124,7 +124,10 @@ fn extract_via_cli(gray: &[u8], w: u32, h: u32, lang: &str) -> Result<String, St
         .write_image(gray, w, h, image::ExtendedColorType::L8)
         .map_err(|e| format!("OCR encode failed: {e}"))?;
 
-    let mut child = Command::new("tesseract")
+    let mut command = Command::new("tesseract");
+    #[cfg(target_os = "windows")]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, crate::CREATE_NO_WINDOW);
+    let mut child = command
         .args(["stdin", "stdout", "-l", lang, "--dpi", "144"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

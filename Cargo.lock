@@ -2666,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "reticle"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "iced",
  "iced_layershell",
@@ -2679,10 +2679,10 @@ dependencies = [
 
 [[package]]
 name = "reticle-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
- "ab_glyph",
  "arboard",
+ "cosmic-text",
  "dirs",
  "image",
  "libc",

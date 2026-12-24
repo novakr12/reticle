@@ -8,11 +8,12 @@ use iced::font::{self, Font};
 use iced::keyboard::{self, Key, key::Named};
 use iced::time::{self, Duration};
 use iced::widget::{
-    Id, button, canvas, column, container, image, operation, responsive, row, space, stack, text,
-    text_input,
+    Id, button, canvas, column, container, image, opaque, operation, responsive, row, space, stack,
+    text, text_input,
 };
 use iced::{Alignment, ContentFit, Element, Fill, Padding, Subscription, Task, Theme, window};
 use reticle_core::annotations::{AnnotationKind, Document, ToolKind};
+use reticle_core::capture::Monitor;
 use reticle_core::config::Config;
 use reticle_core::detect::SnapMap;
 use reticle_core::ocr;
@@ -122,6 +123,7 @@ pub struct LaunchContext {
     pub initial_crop: Option<Rect>,
     pub save_path: Option<PathBuf>,
     pub is_overlay: bool,
+    pub monitor: Option<Monitor>,
     pub record: Option<Format>,
 }
 
@@ -132,6 +134,12 @@ pub fn store_launch_context(ctx: LaunchContext) {
     if let Ok(mut guard) = slot.lock() {
         *guard = Some(ctx);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn launch_monitor_name() -> Option<String> {
+    let guard = LAUNCH_CTX.get()?.lock().ok()?;
+    Some(guard.as_ref()?.monitor.as_ref()?.name.clone())
 }
 
 fn take_launch_context() -> LaunchContext {
@@ -204,6 +212,7 @@ pub struct App {
     display_tiles: Vec<Vec<DisplayTile>>,
     hidden_patches: render::PatchCache,
     is_overlay: bool,
+    desktop: Option<Rect>,
     snap_map: Arc<SnapMap>,
     snap_enabled: bool,
     doc: Document,
@@ -233,8 +242,10 @@ pub struct App {
 
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
-        let ctx = take_launch_context();
-        let config = Config::load();
+        Self::new(take_launch_context(), Config::load())
+    }
+
+    fn new(ctx: LaunchContext, config: Config) -> (Self, Task<Message>) {
         let active_color = ColorRgba::from_hex(&config.default_color_hex).unwrap_or(ColorRgba::RED);
         let stroke_width = config.default_stroke.clamp(2.0, 12.0);
         let beautify = config.beautify_frame;
@@ -249,11 +260,18 @@ impl App {
         let stroke_pill_x = stroke_slot_x(stroke_width);
         let toolbar_slide = if ctx.initial_crop.is_some() { 1.0 } else { 0.0 };
         let base_for_detect = Arc::clone(&ctx.frame);
+        let desktop = ctx.monitor.map(|monitor| monitor.area);
+        let toast = config.damage_message().map(|text| Toast {
+            text,
+            is_error: true,
+            expires_at: Instant::now() + Duration::from_secs(10),
+        });
         let app = Self {
             base_frame: ctx.frame,
             display_tiles,
             hidden_patches: render::PatchCache::default(),
             is_overlay: ctx.is_overlay,
+            desktop,
             snap_map: Arc::new(SnapMap::default()),
             snap_enabled: true,
             doc: Document::new(ctx.initial_crop),
@@ -264,7 +282,7 @@ impl App {
             beautify,
             pending_text: None,
             text_input_id: Id::new("reticle-text-input"),
-            toast: None,
+            toast,
             update_check: UpdateCheck::default(),
             config,
             save_path: ctx.save_path,
@@ -282,9 +300,10 @@ impl App {
         };
         let detect_task = Task::perform(
             async move {
-                let map = tokio::task::spawn_blocking(move || SnapMap::detect(&base_for_detect))
-                    .await
-                    .unwrap_or_default();
+                let map =
+                    tokio::task::spawn_blocking(move || SnapMap::detect(&base_for_detect, desktop))
+                        .await
+                        .unwrap_or_default();
                 Arc::new(map)
             },
             Message::SnapMapReady,
@@ -317,7 +336,14 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![iced::event::listen_with(|event, status, _id| {
-            if status != iced::event::Status::Ignored {
+            let is_escape = matches!(
+                event,
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    ..
+                })
+            );
+            if status != iced::event::Status::Ignored && !is_escape {
                 return None;
             }
             match event {
@@ -354,13 +380,7 @@ impl App {
             return;
         }
         let mut baked = (*self.base_frame).clone();
-        render::hide_pixels(
-            &mut baked,
-            &self.doc.annotations,
-            0.0,
-            0.0,
-            &mut self.hidden_patches,
-        );
+        render::hide_pixels(&mut baked, &self.doc.annotations, &mut self.hidden_patches);
         self.display_tiles = slice_frame_into_tiles(&baked);
     }
 
@@ -493,7 +513,7 @@ impl App {
                     self.selected_annotation = None;
                 }
                 if tool != ToolKind::Text {
-                    self.pending_text = None;
+                    return self.on_commit_text_input();
                 }
                 Task::none()
             }
@@ -632,7 +652,12 @@ impl App {
             Message::CopyAndExit => self.on_copy_and_exit(),
             Message::SaveImage => self.on_save_image(),
             Message::Record(format) => {
-                match spawn_recorder(self.effective_crop(), &self.base_frame, format) {
+                match spawn_recorder(
+                    self.effective_crop(),
+                    self.desktop,
+                    &self.base_frame,
+                    format,
+                ) {
                     Ok(()) => iced::exit(),
                     Err(err) => {
                         self.set_toast(err, true);
@@ -832,7 +857,7 @@ impl App {
             .style(theme::toolbar_pill());
 
             col = col
-                .push(container(prompt).width(Fill).center_x(Fill))
+                .push(container(opaque(prompt)).width(Fill).center_x(Fill))
                 .push(space().height(10));
         }
 
@@ -1063,14 +1088,10 @@ impl App {
         } else if let Some(crop) = self.doc.crop {
             let mut info = row![
                 container(
-                    text(format!(
-                        "{} × {}",
-                        crop.w.round() as u32,
-                        crop.h.round() as u32
-                    ))
-                    .size(11.5)
-                    .font(Font::MONOSPACE)
-                    .color(theme::TEXT),
+                    text(format!("{} × {}", crop.w as u32, crop.h as u32))
+                        .size(11.5)
+                        .font(Font::MONOSPACE)
+                        .color(theme::TEXT),
                 )
                 .padding([3, 7])
                 .style(theme::badge_chip()),
@@ -1087,7 +1108,9 @@ impl App {
             }
 
             let count = self.doc.annotations.len();
-            if count > 0 {
+            if matches!(self.active_tool, ToolKind::Blur | ToolKind::Pixelate) {
+                info = info.push(text("Use Censor for secrets").size(11).color(theme::MUTED));
+            } else if count > 0 {
                 let noun = if count == 1 { "edit" } else { "edits" };
                 info = info.push(text(format!("{count} {noun}")).size(11).color(theme::MUTED));
             }
@@ -1304,10 +1327,15 @@ fn spawn_pinned_preview(
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_recorder(crop: Rect, frame: &RgbaFrame, format: Format) -> Result<(), String> {
+fn spawn_recorder(
+    crop: Rect,
+    desktop: Option<Rect>,
+    frame: &RgbaFrame,
+    format: Format,
+) -> Result<(), String> {
     use std::process::{Command, Stdio};
 
-    let region = reticle_core::record::frame_to_desktop(crop, frame.width, frame.height);
+    let region = reticle_core::record::frame_to_desktop(crop, desktop, frame.width, frame.height);
     let exe = std::env::current_exe().map_err(|e| format!("Cannot find reticle binary: {e}"))?;
     let mut command = Command::new(exe);
     command.arg("--record-region").arg(format!(
@@ -1326,7 +1354,12 @@ fn spawn_recorder(crop: Rect, frame: &RgbaFrame, format: Format) -> Result<(), S
 }
 
 #[cfg(not(target_os = "linux"))]
-fn spawn_recorder(_crop: Rect, _frame: &RgbaFrame, _format: Format) -> Result<(), String> {
+fn spawn_recorder(
+    _crop: Rect,
+    _desktop: Option<Rect>,
+    _frame: &RgbaFrame,
+    _format: Format,
+) -> Result<(), String> {
     Err("Recording is only available on Linux".to_string())
 }
 
@@ -1368,7 +1401,7 @@ fn bar_row<'a>(
     side: Horizontal,
     padding: Padding,
 ) -> Element<'a, Message> {
-    container(bar)
+    container(opaque(bar))
         .width(Fill)
         .align_x(side)
         .padding(padding)
@@ -1411,14 +1444,35 @@ pub fn run_layer_shell() -> iced_layershell::Result {
             size: None,
             margin: (0, 0, 0, 0),
             keyboard_interactivity: KeyboardInteractivity::Exclusive,
-            start_mode: StartMode::Active,
+            start_mode: launch_monitor_name().map_or(StartMode::Active, StartMode::TargetScreen),
             events_transparent: false,
         })
         .antialiasing(true)
         .run()
 }
 
-pub fn window_settings(fullscreen: bool, width: u32, height: u32) -> window::Settings {
+fn on_monitor(area: Rect) -> window::Position {
+    static AREA: OnceLock<Rect> = OnceLock::new();
+    let scale = reticle_core::capture::primary_scale();
+    let area = Rect::new(
+        area.x / scale,
+        area.y / scale,
+        area.w / scale,
+        area.h / scale,
+    );
+    let _ = AREA.set(area);
+    window::Position::SpecificWith(|size, _| {
+        let center = AREA.get().map_or_else(Point::default, |area| area.center());
+        iced::Point::new(center.x - size.width / 2.0, center.y - size.height / 2.0)
+    })
+}
+
+pub fn window_settings(
+    fullscreen: bool,
+    width: u32,
+    height: u32,
+    monitor: Option<Rect>,
+) -> window::Settings {
     let w = (width as f32).clamp(640.0, 1440.0);
     let h = (height as f32).clamp(420.0, 900.0);
     window::Settings {
@@ -1426,7 +1480,7 @@ pub fn window_settings(fullscreen: bool, width: u32, height: u32) -> window::Set
         fullscreen,
         decorations: !fullscreen,
         resizable: !fullscreen,
-        position: window::Position::Centered,
+        position: monitor.map_or(window::Position::Centered, on_monitor),
         level: if fullscreen {
             window::Level::AlwaysOnTop
         } else {
@@ -1445,6 +1499,96 @@ pub fn window_settings(fullscreen: bool, width: u32, height: u32) -> window::Set
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app(config: Config) -> App {
+        let frame = RgbaFrame::new_filled(400, 300, ColorRgba::BLACK);
+        let ctx = LaunchContext {
+            initial_crop: Some(frame.full_rect()),
+            frame: Arc::new(frame),
+            save_path: None,
+            is_overlay: false,
+            monitor: None,
+            record: None,
+        };
+        App::new(ctx, config).0
+    }
+
+    #[test]
+    fn the_window_opens_in_the_middle_of_the_captured_monitor() {
+        let size = iced::Size::new(1000.0, 800.0);
+        let window::Position::SpecificWith(place) =
+            on_monitor(Rect::new(-1920.0, 100.0, 1920.0, 1080.0))
+        else {
+            panic!("no position");
+        };
+        let scale = reticle_core::capture::primary_scale();
+        assert_eq!(
+            place(size, iced::Size::new(2560.0, 1440.0)),
+            iced::Point::new(-960.0 / scale - 500.0, 640.0 / scale - 400.0)
+        );
+    }
+
+    fn app_with_typed_label() -> App {
+        let mut app = test_app(Config::default());
+        for message in [
+            Message::SelectTool(ToolKind::Text),
+            Message::BeginTextInput(Point::new(20.0, 30.0)),
+            Message::TextInputChanged("hello".to_string()),
+        ] {
+            let _ = app.update(message);
+        }
+        app
+    }
+
+    #[test]
+    fn typed_label_is_kept_by_exports_and_tool_changes() {
+        for message in [
+            Message::CopyAndExit,
+            Message::SaveImage,
+            Message::PinImage,
+            Message::SelectTool(ToolKind::Arrow),
+        ] {
+            let mut app = app_with_typed_label();
+            let _ = app.update(message);
+            assert!(app.pending_text.is_none());
+            assert!(matches!(
+                &app.doc.annotations[..],
+                [ann] if matches!(&ann.kind, AnnotationKind::Text { content, .. } if content == "hello")
+            ));
+        }
+
+        let mut app = app_with_typed_label();
+        let _ = app.update(Message::CancelTextInput);
+        assert!(app.pending_text.is_none() && app.doc.annotations.is_empty());
+    }
+
+    #[test]
+    fn selection_and_saved_picture_have_the_same_whole_size() {
+        let mut app = test_app(Config::default());
+        let dragged = Rect::from_points(Point::new(10.4, 10.4), Point::new(110.2, 60.3));
+        let _ = app.update(Message::SetCrop(Some(dragged)));
+        assert_eq!(app.doc.crop, Some(Rect::new(10.0, 10.0, 100.0, 50.0)));
+        let saved = render::render_export(
+            &app.base_frame,
+            app.effective_crop(),
+            &[],
+            ExportStyle::default(),
+        );
+        assert_eq!((saved.width, saved.height), (100, 50));
+    }
+
+    #[test]
+    fn damaged_settings_are_reported_in_the_editor() {
+        assert!(test_app(Config::default()).toast.is_none());
+        let app = test_app(Config {
+            damaged_file: Some(PathBuf::from("config.json.corrupt")),
+            ..Config::default()
+        });
+        assert!(
+            app.toast
+                .is_some_and(|t| t.is_error && t.text.contains("config.json.corrupt"))
+        );
+    }
 
     #[test]
     fn tool_slot_geometry_is_monotonic_and_matches_widths() {

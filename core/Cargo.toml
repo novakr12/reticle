@@ -1,6 +1,6 @@
 [package]
 name = "reticle-core"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 description = "Core capture, annotation, and rendering library for Reticle"
 license = "AGPL-3.0-or-later"
@@ -8,8 +8,8 @@ repository = "https://github.com/novakr12/reticle"
 publish = false
 
 [dependencies]
-ab_glyph = "0.2"
 arboard = "3"
+cosmic-text = "0.15"
 dirs = "7"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 serde = { version = "1", features = ["derive"] }
@@ -28,8 +28,10 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }

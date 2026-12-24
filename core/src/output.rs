@@ -112,7 +112,10 @@ pub fn run_after_save(command: &[String], file: &Path) -> io::Result<()> {
     let Some((program, args)) = command.split_first() else {
         return Ok(());
     };
-    let mut child = match std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, crate::CREATE_NO_WINDOW);
+    let mut child = match command
         .args(after_save_args(args, file))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

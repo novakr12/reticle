@@ -490,8 +490,8 @@ mod linux {
         Some([left, top, right, bottom])
     }
 
-    pub fn frame_to_desktop(rect: Rect, frame_w: u32, frame_h: u32) -> Rect {
-        let Some(desktop) = logical_desktop_bounds() else {
+    pub fn frame_to_desktop(rect: Rect, desktop: Option<Rect>, frame_w: u32, frame_h: u32) -> Rect {
+        let Some(desktop) = desktop.or_else(logical_desktop_bounds) else {
             return rect;
         };
         let (sx, sy) = (desktop.w / frame_w as f32, desktop.h / frame_h as f32);
@@ -681,6 +681,20 @@ mod linux {
             );
             let elsewhere = Rect::new(10.0, 10.0, 300.0, 300.0);
             assert_eq!(crop_margins(elsewhere, right_monitor, 2560, 1440), None);
+        }
+
+        #[test]
+        fn selections_on_one_monitor_keep_their_desktop_position() {
+            let right_monitor = Rect::new(1920.0, 100.0, 1280.0, 720.0);
+            assert_eq!(
+                frame_to_desktop(
+                    Rect::new(200.0, 100.0, 400.0, 300.0),
+                    Some(right_monitor),
+                    2560,
+                    1440
+                ),
+                Rect::new(2020.0, 150.0, 200.0, 150.0)
+            );
         }
 
         #[test]

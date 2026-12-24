@@ -25,6 +25,38 @@ pub fn supports_layer_shell() -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Monitor {
+    pub name: String,
+    pub area: crate::Rect,
+}
+
+pub fn capture_focused_monitor() -> Option<(RgbaFrame, Monitor)> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::capture_focused_monitor()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win::capture_focused_monitor()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+pub fn primary_scale() -> f32 {
+    #[cfg(target_os = "windows")]
+    {
+        win::primary_scale()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        1.0
+    }
+}
+
 /// Capture the current desktop into an `RgbaFrame`.
 pub fn capture_screen() -> io::Result<RgbaFrame> {
     #[cfg(target_os = "linux")]
@@ -112,11 +144,11 @@ mod linux {
         let mut errors = Vec::new();
 
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            match capture_wlr_screencopy() {
+            match capture_wlr_screencopy(None) {
                 Ok(frame) => return Ok(frame),
                 Err(e) => errors.push(format!("wlr-screencopy: {e}")),
             }
-            match capture_grim() {
+            match capture_grim(None) {
                 Ok(frame) => return Ok(frame),
                 Err(e) => errors.push(format!("grim: {e}")),
             }
@@ -134,6 +166,51 @@ mod linux {
                 errors.join("; ")
             }
         )))
+    }
+
+    pub fn capture_focused_monitor() -> Option<(RgbaFrame, Monitor)> {
+        let name = focused_output()?;
+        let area = find_monitor(|monitor| monitor.name == name)?.area;
+        let frame = capture_wlr_screencopy(Some(&name))
+            .or_else(|_| capture_grim(Some(&name)))
+            .ok()?;
+        Some((frame, Monitor { name, area }))
+    }
+
+    fn focused_output() -> Option<String> {
+        let (program, args) = [
+            (
+                "UMBRIEL_SOCKET",
+                "umbriel",
+                ["outputs", "--json"].as_slice(),
+            ),
+            (
+                "HYPRLAND_INSTANCE_SIGNATURE",
+                "hyprctl",
+                &["monitors", "-j"],
+            ),
+            ("SWAYSOCK", "swaymsg", &["-t", "get_outputs"]),
+            ("NIRI_SOCKET", "niri", &["msg", "--json", "focused-output"]),
+        ]
+        .into_iter()
+        .find(|(socket, ..)| std::env::var_os(socket).is_some())
+        .map(|(_, program, args)| (program, args))?;
+        let out = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        focused_name(&out.stdout)
+    }
+
+    fn focused_name(outputs: &[u8]) -> Option<String> {
+        let outputs: serde_json::Value = serde_json::from_slice(outputs).ok()?;
+        let focused = match outputs.as_array() {
+            Some(all) => all.iter().find(|o| o["focused"] == true)?,
+            None => &outputs,
+        };
+        Some(focused["name"].as_str()?.to_string())
     }
 
     struct OutputInfo {
@@ -467,18 +544,26 @@ mod linux {
         Ok((queue, state))
     }
 
-    pub fn monitor_at(x: f32, y: f32) -> Option<(String, crate::Rect)> {
+    fn find_monitor(wanted: impl Fn(&Monitor) -> bool) -> Option<Monitor> {
         let (_queue, state) = connect_outputs().ok()?;
-        state.outputs.into_iter().find_map(|o| {
-            let area = crate::Rect::new(
-                o.logical_x as f32,
-                o.logical_y as f32,
-                o.logical_w as f32,
-                o.logical_h as f32,
-            );
-            let inside =
-                (area.x..area.x + area.w).contains(&x) && (area.y..area.y + area.h).contains(&y);
-            inside.then_some((o.name, area))
+        state
+            .outputs
+            .into_iter()
+            .map(|o| Monitor {
+                name: o.name,
+                area: crate::Rect::new(
+                    o.logical_x as f32,
+                    o.logical_y as f32,
+                    o.logical_w as f32,
+                    o.logical_h as f32,
+                ),
+            })
+            .find(|monitor| monitor.area.w > 0.0 && monitor.area.h > 0.0 && wanted(monitor))
+    }
+
+    pub fn monitor_at(x: f32, y: f32) -> Option<Monitor> {
+        find_monitor(|Monitor { area, .. }| {
+            (area.x..area.x + area.w).contains(&x) && (area.y..area.y + area.h).contains(&y)
         })
     }
 
@@ -514,8 +599,11 @@ mod linux {
         ))
     }
 
-    fn capture_wlr_screencopy() -> io::Result<RgbaFrame> {
+    fn capture_wlr_screencopy(only: Option<&str>) -> io::Result<RgbaFrame> {
         let (mut queue, mut state) = connect_outputs()?;
+        state
+            .outputs
+            .retain(|o| only.is_none_or(|name| o.name == name));
         let qh = queue.handle();
 
         let shm = state
@@ -535,10 +623,10 @@ mod linux {
             ));
         }
 
-        if state.outputs.len() > 1 && state.outputs.iter().any(|o| o.rotated) {
+        if state.outputs.iter().any(|o| o.rotated) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "rotated output in a multi-monitor layout",
+                "a rotated monitor needs grim or the screenshot portal",
             ));
         }
 
@@ -714,8 +802,12 @@ mod linux {
         Some(std::ffi::OsString::from_vec(out).into())
     }
 
-    fn capture_grim() -> io::Result<RgbaFrame> {
-        let out = Command::new("grim")
+    fn capture_grim(only: Option<&str>) -> io::Result<RgbaFrame> {
+        let mut command = Command::new("grim");
+        if let Some(name) = only {
+            command.args(["-o", name]);
+        }
+        let out = command
             .args(["-t", "png", "-"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -787,6 +879,17 @@ mod linux {
         }
 
         #[test]
+        fn finds_the_focused_output() {
+            let two = br#"[{"name":"DP-1","focused":false},{"name":"DP-2","focused":true}]"#;
+            assert_eq!(focused_name(two).as_deref(), Some("DP-2"));
+            assert_eq!(focused_name(br#"[{"name":"DP-1"}]"#), None);
+            assert_eq!(focused_name(b"not running"), None);
+            let niri = br#"{"name":"eDP-1","make":"BOE","logical":{"x":0,"y":0}}"#;
+            assert_eq!(focused_name(niri).as_deref(), Some("eDP-1"));
+            assert_eq!(focused_name(b"null"), None);
+        }
+
+        #[test]
         fn decodes_portal_file_uris() {
             let path = |u| file_uri_to_path(u).map(|p| p.to_string_lossy().into_owned());
             assert_eq!(
@@ -805,18 +908,53 @@ mod linux {
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
+    use ::windows::Win32::Foundation::POINT;
     use ::windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, ReleaseDC, SRCCOPY,
-        SelectObject,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, HBITMAP,
+        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+        ReleaseDC, SRCCOPY, SelectObject,
     };
     use ::windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+        SetProcessDpiAwarenessContext,
     };
     use ::windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        GetCursorPos, GetSystemMetrics, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
+
+    pub fn capture_focused_monitor() -> Option<(RgbaFrame, Monitor)> {
+        let area = unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if GetSystemMetrics(SM_CMONITORS) < 2 {
+                return None;
+            }
+            let mut pointer = POINT::default();
+            GetCursorPos(&mut pointer).ok()?;
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let monitor = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(monitor, &mut info).ok().ok()?;
+            info.rcMonitor
+        };
+        let (w, h) = (area.right - area.left, area.bottom - area.top);
+        let frame = capture_area(area.left, area.top, w, h).ok()?;
+        let area = crate::Rect::new(area.left as f32, area.top as f32, w as f32, h as f32);
+        let name = String::new();
+        Some((frame, Monitor { name, area }))
+    }
+
+    pub fn primary_scale() -> f32 {
+        let (mut dpi, mut dpi_y) = (96, 96);
+        unsafe {
+            let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            let _ = GetDpiForMonitor(primary, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+        }
+        dpi as f32 / 96.0
+    }
 
     pub fn capture_windows() -> io::Result<RgbaFrame> {
         unsafe {
@@ -825,6 +963,12 @@ mod win {
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            capture_area(vx, vy, vw, vh)
+        }
+    }
+
+    fn capture_area(vx: i32, vy: i32, vw: i32, vh: i32) -> io::Result<RgbaFrame> {
+        unsafe {
             if vw <= 0 || vh <= 0 {
                 return Err(io::Error::other("invalid virtual screen dimensions"));
             }

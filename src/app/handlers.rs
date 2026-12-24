@@ -3,6 +3,7 @@ use super::*;
 impl App {
     pub(super) fn on_set_crop(&mut self, crop: Option<Rect>) -> Task<Message> {
         self.bars_hidden = false;
+        let crop = crop.map(Rect::to_whole_pixels);
         let first_crop = self.doc.crop.is_none() && crop.is_some();
         self.doc.crop = crop;
         if crop.is_some() {
@@ -166,6 +167,7 @@ impl App {
             return Task::none();
         }
         self.busy_export = true;
+        let _ = self.on_commit_text_input();
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
         let anns = self.doc.annotations.clone();
@@ -185,6 +187,7 @@ impl App {
             return Task::none();
         }
         self.busy_export = true;
+        let _ = self.on_commit_text_input();
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
         let anns = self.doc.annotations.clone();
@@ -211,6 +214,7 @@ impl App {
             return Task::none();
         }
         self.busy_export = true;
+        let _ = self.on_commit_text_input();
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
         let anns = self.doc.annotations.clone();

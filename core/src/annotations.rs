@@ -1,3 +1,4 @@
+use crate::shapes::text_pill_rect;
 use crate::{ColorRgba, Point, Rect};
 use serde::{Deserialize, Serialize};
 
@@ -151,11 +152,7 @@ impl Annotation {
                 pos,
                 content,
                 font_size,
-            } => {
-                let est_w = (content.chars().count() as f32 * font_size * 0.6 + 18.0).max(40.0);
-                let est_h = font_size * 1.4 + 12.0;
-                Rect::new(pos.x, pos.y, est_w, est_h)
-            }
+            } => text_pill_rect(*pos, content, *font_size),
         }
     }
 
@@ -228,6 +225,10 @@ impl Annotation {
             }
         }
     }
+}
+
+pub fn hiding_strength(area: Rect, stroke: f32) -> u32 {
+    ((area.h * 0.4).max(15.0) + stroke * 2.0).round() as u32
 }
 
 pub fn point_to_segment_dist(p: Point, a: Point, b: Point) -> f32 {
@@ -360,6 +361,44 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shapes::{Outline, Shape, annotation_shapes};
+
+    #[test]
+    fn hiding_strength_grows_with_the_area_and_the_pen() {
+        let line = Rect::new(0.0, 0.0, 300.0, 20.0);
+        let heading = Rect::new(0.0, 0.0, 300.0, 90.0);
+        assert!(hiding_strength(line, 2.5) >= 18);
+        assert!(hiding_strength(line, 7.0) > hiding_strength(line, 2.5));
+        assert!(hiding_strength(heading, 2.5) > hiding_strength(line, 2.5));
+        assert!(hiding_strength(heading, 7.0) > hiding_strength(heading, 2.5));
+    }
+
+    #[test]
+    fn text_bounds_match_the_drawn_label_box() {
+        let widths = ["iiiiiiii", "WWWWWWWW"].map(|content| {
+            let ann = Annotation {
+                id: 1,
+                color: ColorRgba::RED,
+                stroke: 4.0,
+                kind: AnnotationKind::Text {
+                    pos: Point::new(10.0, 20.0),
+                    content: content.to_string(),
+                    font_size: 22.0,
+                },
+            };
+            let shapes = annotation_shapes(&ann.kind, ann.color, ann.stroke);
+            let Shape::Fill {
+                outline: Outline::RoundedRect(drawn, _),
+                ..
+            } = shapes[0]
+            else {
+                panic!("expected a label box, got {:?}", shapes[0]);
+            };
+            assert_eq!(ann.bounds(), drawn);
+            drawn.w
+        });
+        assert!(widths[1] >= widths[0]);
+    }
 
     #[test]
     fn document_undo_redo_and_callout_numbering() {
