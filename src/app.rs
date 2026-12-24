@@ -2,21 +2,22 @@ mod handlers;
 
 use crate::bars::{self, Spot};
 use crate::canvas::{ReticleCanvas, on_screen};
+use crate::ocr_box::{self, OcrBox};
 use crate::theme;
 use iced::alignment::Horizontal;
 use iced::font::{self, Font};
 use iced::keyboard::{self, Key, key::Named};
+use iced::mouse;
 use iced::time::{self, Duration};
 use iced::widget::{
-    Id, button, canvas, column, container, image, opaque, operation, responsive, row, space, stack,
-    text, text_input,
+    Id, button, canvas, column, container, image, mouse_area, opaque, operation, responsive, row,
+    space, stack, text, text_editor, text_input,
 };
 use iced::{Alignment, ContentFit, Element, Fill, Padding, Subscription, Task, Theme, window};
 use reticle_core::annotations::{AnnotationKind, Document, ToolKind};
 use reticle_core::capture::Monitor;
 use reticle_core::config::Config;
 use reticle_core::detect::SnapMap;
-use reticle_core::ocr;
 use reticle_core::output;
 use reticle_core::record::Format;
 use reticle_core::render::{self, ExportStyle};
@@ -29,6 +30,11 @@ use std::time::Instant;
 const TOOL_SLOT_WIDTHS: [f32; 10] = [48.0, 48.0, 40.0, 64.0, 58.0, 40.0, 42.0, 38.0, 40.0, 52.0];
 const TOOL_SPACING: f32 = 2.0;
 const SLOT_HEIGHT: f32 = 26.0;
+const PLAIN_ARROW: mouse::Interaction = if cfg!(target_os = "linux") {
+    mouse::Interaction::ContextMenu
+} else {
+    mouse::Interaction::Idle
+};
 const STROKE_SLOT_WIDTH: f32 = 26.0;
 const STROKE_SPACING: f32 = 2.0;
 
@@ -189,6 +195,9 @@ pub enum Message {
     ToggleSnap,
     OcrRegion,
     OcrFinished(Result<String, String>),
+    OcrEdited(text_editor::Action),
+    OcrCopy,
+    OcrClose,
     PinImage,
     PinFinished(Result<(), String>),
     CopyAndExit,
@@ -230,6 +239,8 @@ pub struct App {
     record: Option<Format>,
     busy_export: bool,
     busy_ocr: bool,
+    ocr_box: Option<OcrBox>,
+    ocr_area: Rect,
     tool_pill_x: f32,
     tool_pill_w: f32,
     stroke_pill_x: f32,
@@ -289,6 +300,8 @@ impl App {
             record: ctx.record,
             busy_export: false,
             busy_ocr: false,
+            ocr_box: None,
+            ocr_area: Rect::default(),
             tool_pill_x,
             tool_pill_w,
             stroke_pill_x,
@@ -424,6 +437,22 @@ impl App {
         let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
             return Task::none();
         };
+        self.handle_key_pressed(key, modifiers)
+    }
+
+    fn handle_key_pressed(&mut self, key: Key, modifiers: keyboard::Modifiers) -> Task<Message> {
+        if self.ocr_box.is_some() {
+            if modifiers.control()
+                && let Key::Character(ref c) = key
+                && c.eq_ignore_ascii_case("c")
+            {
+                return self.update(Message::OcrCopy);
+            }
+            if matches!(key, Key::Named(Named::Escape)) {
+                return self.update(Message::OcrClose);
+            }
+            return Task::none();
+        }
 
         if self.pending_text.is_some() {
             if matches!(key, Key::Named(Named::Escape)) {
@@ -561,6 +590,9 @@ impl App {
             }
             Message::DeleteSelected => self.on_delete_selected(),
             Message::BeginTextInput(pos) => {
+                if self.busy_ocr {
+                    return Task::none();
+                }
                 self.pending_text = Some((pos, String::new()));
                 operation::focus(self.text_input_id.clone())
             }
@@ -605,6 +637,9 @@ impl App {
                 Task::none()
             }
             Message::CopyHexValue(hex) => {
+                if self.ocr_box.is_some() {
+                    return Task::none();
+                }
                 match output::copy_text_to_clipboard(&hex) {
                     Ok(()) => self.set_toast(format!("Copied {hex}"), false),
                     Err(err) => self.set_toast(format!("Copy failed: {err}"), true),
@@ -633,9 +668,34 @@ impl App {
             Message::OcrFinished(res) => {
                 self.busy_ocr = false;
                 match res {
+                    Ok(text) => {
+                        self.toast = None;
+                        let (ocr_box, focus) = OcrBox::open(&text);
+                        self.ocr_box = Some(ocr_box);
+                        return focus;
+                    }
+                    Err(err) => self.set_toast(err, true),
+                }
+                Task::none()
+            }
+            Message::OcrEdited(action) => {
+                if let Some(ocr_box) = &mut self.ocr_box {
+                    ocr_box.edit(action);
+                }
+                Task::none()
+            }
+            Message::OcrCopy => {
+                let Some(ocr_box) = &self.ocr_box else {
+                    return Task::none();
+                };
+                match ocr_box.copy() {
                     Ok(msg) => self.set_toast(msg, false),
                     Err(err) => self.set_toast(err, true),
                 }
+                Task::none()
+            }
+            Message::OcrClose => {
+                self.ocr_box = None;
                 Task::none()
             }
             Message::PinImage => self.on_pin_image(),
@@ -780,6 +840,9 @@ impl App {
     }
 
     fn view_bars(&self, size: iced::Size) -> Element<'_, Message> {
+        if let Some(ocr_box) = &self.ocr_box {
+            return self.view_ocr_box(ocr_box, size);
+        }
         let spots = self
             .doc
             .crop
@@ -857,7 +920,7 @@ impl App {
             .style(theme::toolbar_pill());
 
             col = col
-                .push(container(opaque(prompt)).width(Fill).center_x(Fill))
+                .push(container(solid(prompt)).width(Fill).center_x(Fill))
                 .push(space().height(10));
         }
 
@@ -888,6 +951,32 @@ impl App {
         }
 
         col.into()
+    }
+
+    fn view_ocr_box<'a>(&'a self, ocr_box: &'a OcrBox, size: iced::Size) -> Element<'a, Message> {
+        let panel = iced::Size::new(
+            ocr_box::SIZE.width.min(size.width),
+            ocr_box::SIZE.height.min(size.height),
+        );
+        let crop = on_screen(size, &self.base_frame, self.ocr_area);
+        let spot = bars::beside(size, crop, panel);
+        let notice = self.toast.as_ref().map(|t| (t.text.as_str(), t.is_error));
+        let content = ocr_box.view(
+            notice,
+            Message::OcrEdited,
+            Message::OcrCopy,
+            Message::OcrClose,
+        );
+        solid(
+            container(container(content).width(panel.width).height(panel.height))
+                .width(Fill)
+                .height(Fill)
+                .padding(Padding {
+                    top: spot.y,
+                    left: spot.x,
+                    ..Padding::ZERO
+                }),
+        )
     }
 
     fn view_top_toolbar(&self) -> Element<'_, Message> {
@@ -1370,14 +1459,14 @@ fn medium_font() -> Font {
     }
 }
 
-fn kbd<'a>(key: &'a str) -> Element<'a, Message> {
+pub fn kbd<'a, M: 'a>(key: &'a str) -> Element<'a, M> {
     container(text(key).size(10).font(medium_font()))
         .padding(Padding::from([2, 5]))
         .style(theme::kbd_chip())
         .into()
 }
 
-fn kbd_on_accent<'a>(key: &'a str) -> Element<'a, Message> {
+pub fn kbd_on_accent<'a, M: 'a>(key: &'a str) -> Element<'a, M> {
     container(
         text(key)
             .size(10)
@@ -1396,12 +1485,16 @@ fn key_hint<'a>(key: &'a str, label: &'a str) -> Element<'a, Message> {
         .into()
 }
 
+fn solid<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    opaque(mouse_area(content).interaction(PLAIN_ARROW))
+}
+
 fn bar_row<'a>(
     bar: Element<'a, Message>,
     side: Horizontal,
     padding: Padding,
 ) -> Element<'a, Message> {
-    container(opaque(bar))
+    container(solid(bar))
         .width(Fill)
         .align_x(side)
         .padding(padding)
@@ -1575,6 +1668,65 @@ mod tests {
             ExportStyle::default(),
         );
         assert_eq!((saved.width, saved.height), (100, 50));
+    }
+
+    #[test]
+    fn ocr_text_opens_a_box_that_escape_closes() {
+        let mut app = test_app(Config::default());
+        let _ = app.update(Message::OcrFinished(Ok("helo".to_string())));
+        assert!(app.ocr_box.is_some());
+        let _ = app.handle_key_pressed(Key::Named(Named::Escape), keyboard::Modifiers::empty());
+        assert!(app.ocr_box.is_none());
+    }
+
+    #[test]
+    fn keys_typed_while_the_ocr_box_is_open_do_nothing_else() {
+        let mut app = test_app(Config::default());
+        let _ = app.update(Message::OcrFinished(Ok("helo".to_string())));
+        let tool = app.active_tool;
+        for pressed in [
+            Key::Character("o".into()),
+            Key::Named(Named::Delete),
+            Key::Character("c".into()),
+        ] {
+            let _ = app.handle_key_pressed(pressed, keyboard::Modifiers::empty());
+            assert!(!app.busy_ocr);
+            assert!(app.ocr_box.is_some());
+            assert!(app.doc.annotations.is_empty());
+            assert_eq!(app.active_tool, tool);
+        }
+    }
+
+    #[test]
+    fn a_label_is_finished_before_ocr_and_not_started_during_it() {
+        let mut app = app_with_typed_label();
+        let _ = app.update(Message::OcrRegion);
+        assert!(app.busy_ocr && app.pending_text.is_none());
+        assert_eq!(app.doc.annotations.len(), 1);
+        let _ = app.update(Message::BeginTextInput(Point::new(20.0, 30.0)));
+        assert!(app.pending_text.is_none());
+    }
+
+    #[test]
+    fn the_ocr_box_stays_next_to_the_area_that_was_read() {
+        let mut app = test_app(Config::default());
+        let read = Rect::new(10.0, 10.0, 50.0, 40.0);
+        let _ = app.update(Message::SetCrop(Some(read)));
+        let _ = app.update(Message::OcrRegion);
+        let _ = app.update(Message::SetCrop(Some(Rect::new(200.0, 200.0, 50.0, 40.0))));
+        assert_eq!(app.ocr_area, read);
+    }
+
+    #[test]
+    fn ocr_failure_leaves_the_box_closed_with_an_error_toast() {
+        let mut app = test_app(Config::default());
+        let _ = app.update(Message::OcrFinished(Err("No text detected".to_string())));
+        assert!(app.ocr_box.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.is_error && t.text == "No text detected")
+        );
     }
 
     #[test]

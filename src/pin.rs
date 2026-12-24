@@ -1,16 +1,18 @@
+use crate::ocr_box::{self, OcrBox};
 use crate::theme;
 use iced::border::Radius;
 use iced::keyboard::{self, Key, key::Named};
 use iced::mouse;
 use iced::time::{self, Duration};
-use iced::widget::{button, column, container, image, mouse_area, row, space, stack, text};
+use iced::widget::{
+    button, column, container, image, mouse_area, row, space, stack, text, text_editor,
+};
 use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Fill, Padding, Size, Subscription,
     Task, Theme, window,
 };
 use reticle_core::RgbaFrame;
 use reticle_core::config::Config;
-use reticle_core::ocr;
 use reticle_core::output;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -79,12 +81,17 @@ enum PinMessage {
     KeyEvent(keyboard::Event),
     CopyImage,
     SaveImage,
+    OcrRead,
+    OcrFinished(Result<String, String>),
+    OcrEdited(text_editor::Action),
     OcrCopy,
+    OcrClose,
     ActionFinished(Result<String, String>),
     ZoomDelta(f32),
     OpacityDelta(f32),
     ResetView,
     ToastTick,
+    Resized(Size),
     Close,
 }
 
@@ -92,6 +99,7 @@ struct PinApp {
     frame: Arc<RgbaFrame>,
     handle: image::Handle,
     base_size: Size,
+    size: Size,
     zoom: f32,
     opacity: f32,
     hovered: bool,
@@ -99,6 +107,7 @@ struct PinApp {
     toast: Option<Toast>,
     config: Config,
     busy: bool,
+    ocr_box: Option<OcrBox>,
 }
 
 impl PinApp {
@@ -117,6 +126,7 @@ impl PinApp {
                 frame,
                 handle,
                 base_size,
+                size: base_size,
                 zoom: 1.0,
                 opacity: 1.0,
                 hovered: false,
@@ -124,6 +134,7 @@ impl PinApp {
                 toast,
                 config,
                 busy: false,
+                ocr_box: None,
             },
             Task::none(),
         )
@@ -145,16 +156,21 @@ impl PinApp {
     }
 
     fn subscription(&self) -> Subscription<PinMessage> {
-        let mut subs = vec![iced::event::listen_with(
-            |event, _status, _id| match event {
-                iced::Event::Keyboard(
-                    ev @ (keyboard::Event::KeyPressed { .. }
-                    | keyboard::Event::KeyReleased { .. }
-                    | keyboard::Event::ModifiersChanged(_)),
-                ) => Some(PinMessage::KeyEvent(ev)),
-                _ => None,
-            },
-        )];
+        let mut subs = vec![iced::event::listen_with(|event, status, _id| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
+                if status == iced::event::Status::Captured
+                    && !matches!(key, Key::Named(Named::Escape)) =>
+            {
+                None
+            }
+            iced::Event::Keyboard(
+                ev @ (keyboard::Event::KeyPressed { .. }
+                | keyboard::Event::KeyReleased { .. }
+                | keyboard::Event::ModifiersChanged(_)),
+            ) => Some(PinMessage::KeyEvent(ev)),
+            _ => None,
+        })];
+        subs.push(window::resize_events().map(|(_, size)| PinMessage::Resized(size)));
         if self.toast.is_some() {
             subs.push(time::every(Duration::from_millis(350)).map(|_| PinMessage::ToastTick));
         }
@@ -169,13 +185,31 @@ impl PinApp {
         });
     }
 
+    fn window_size(&self) -> Size {
+        let Size { width, height } = self.size;
+        if self.ocr_box.is_none() {
+            return self.size;
+        }
+        let extra = if height < 2.0 * ocr_box::SIZE.height {
+            ocr_box::SIZE.height
+        } else {
+            0.0
+        };
+        Size::new(width.max(ocr_box::SIZE.width), height + extra)
+    }
+
+    fn resize(&self) -> Task<PinMessage> {
+        let size = self.window_size();
+        window::latest().and_then(move |id| window::resize(id, size))
+    }
+
     fn apply_zoom(&mut self, next_zoom: f32) -> Task<PinMessage> {
         self.zoom = next_zoom.clamp(0.35, 3.0);
-        let new_size = Size::new(
+        self.size = Size::new(
             (self.base_size.width * self.zoom).max(120.0),
             (self.base_size.height * self.zoom).max(80.0),
         );
-        window::latest().and_then(move |id| window::resize(id, new_size))
+        self.resize()
     }
 
     fn update(&mut self, message: PinMessage) -> Task<PinMessage> {
@@ -216,6 +250,18 @@ impl PinApp {
                 }
                 keyboard::Event::KeyPressed { key, modifiers, .. } => {
                     self.shift_down = modifiers.shift();
+                    if self.ocr_box.is_some() {
+                        if matches!(key, Key::Named(Named::Escape)) {
+                            return self.update(PinMessage::OcrClose);
+                        }
+                        if modifiers.control()
+                            && let Key::Character(ref c) = key
+                            && c.eq_ignore_ascii_case("c")
+                        {
+                            return self.update(PinMessage::OcrCopy);
+                        }
+                        return Task::none();
+                    }
                     if matches!(key, Key::Named(Named::Escape)) {
                         return iced::exit();
                     }
@@ -225,7 +271,7 @@ impl PinApp {
                         return match c.to_ascii_lowercase().as_str() {
                             "c" => self.update(PinMessage::CopyImage),
                             "s" => self.update(PinMessage::SaveImage),
-                            "o" => self.update(PinMessage::OcrCopy),
+                            "o" => self.update(PinMessage::OcrRead),
                             _ => Task::none(),
                         };
                     }
@@ -233,7 +279,7 @@ impl PinApp {
                         Key::Named(Named::Enter) => self.update(PinMessage::CopyImage),
                         Key::Character(ref c) => match c.to_ascii_lowercase().as_str() {
                             "q" => iced::exit(),
-                            "o" => self.update(PinMessage::OcrCopy),
+                            "o" => self.update(PinMessage::OcrRead),
                             "+" | "=" => self.update(PinMessage::ZoomDelta(0.10)),
                             "-" | "_" => self.update(PinMessage::ZoomDelta(-0.10)),
                             "0" => self.update(PinMessage::ResetView),
@@ -305,29 +351,55 @@ impl PinApp {
                     PinMessage::ActionFinished,
                 )
             }
-            PinMessage::OcrCopy => {
-                if self.busy {
+            PinMessage::OcrRead => {
+                if self.busy || self.ocr_box.is_some() {
                     return Task::none();
                 }
                 self.busy = true;
                 let frame = Arc::clone(&self.frame);
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || {
-                            let extracted = ocr::extract_text(&frame)?;
-                            if extracted.is_empty() {
-                                return Err("No text detected".to_string());
-                            }
-                            output::copy_text_to_clipboard(&extracted)
-                                .map_err(|e| e.to_string())?;
-                            let chars = extracted.chars().count();
-                            Ok::<String, String>(format!("Copied {chars} chars"))
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?
+                        tokio::task::spawn_blocking(move || ocr_box::read(&frame))
+                            .await
+                            .map_err(|e| e.to_string())?
                     },
-                    PinMessage::ActionFinished,
+                    PinMessage::OcrFinished,
                 )
+            }
+            PinMessage::OcrFinished(res) => {
+                self.busy = false;
+                match res {
+                    Ok(text) => {
+                        self.toast = None;
+                        let (ocr_box, focus) = OcrBox::open(&text);
+                        self.ocr_box = Some(ocr_box);
+                        Task::batch([self.resize(), focus])
+                    }
+                    Err(err) => {
+                        self.set_toast(err, true);
+                        Task::none()
+                    }
+                }
+            }
+            PinMessage::OcrEdited(action) => {
+                if let Some(ocr_box) = &mut self.ocr_box {
+                    ocr_box.edit(action);
+                }
+                Task::none()
+            }
+            PinMessage::OcrCopy => {
+                let Some(ocr_box) = &self.ocr_box else {
+                    return Task::none();
+                };
+                match ocr_box.copy() {
+                    Ok(msg) => self.set_toast(msg, false),
+                    Err(err) => self.set_toast(err, true),
+                }
+                Task::none()
+            }
+            PinMessage::OcrClose => {
+                self.ocr_box = None;
+                self.resize()
             }
             PinMessage::ActionFinished(res) => {
                 self.busy = false;
@@ -344,6 +416,12 @@ impl PinApp {
                     .is_some_and(|t| Instant::now() >= t.expires_at)
                 {
                     self.toast = None;
+                }
+                Task::none()
+            }
+            PinMessage::Resized(size) => {
+                if self.ocr_box.is_none() {
+                    self.size = size;
                 }
                 Task::none()
             }
@@ -366,7 +444,7 @@ impl PinApp {
 
         let mut layers = stack![img].width(Fill).height(Fill);
 
-        if self.hovered || self.toast.is_some() {
+        if self.ocr_box.is_none() && (self.hovered || self.toast.is_some()) {
             let mut overlay = column![].width(Fill).height(Fill).padding(Padding::from(8));
 
             if self.hovered {
@@ -380,7 +458,7 @@ impl PinApp {
                         button(text("OCR").size(11))
                             .padding([3, 7])
                             .style(theme::pill_button(false))
-                            .on_press(PinMessage::OcrCopy),
+                            .on_press(PinMessage::OcrRead),
                         button(text("Save").size(11))
                             .padding([3, 7])
                             .style(theme::pill_button(false))
@@ -420,28 +498,77 @@ impl PinApp {
             layers = layers.push(overlay);
         }
 
+        let ocr_panel = self.ocr_box.as_ref().map(|ocr_box| {
+            let notice = self.toast.as_ref().map(|t| (t.text.as_str(), t.is_error));
+            container(ocr_box.view(
+                notice,
+                PinMessage::OcrEdited,
+                PinMessage::OcrCopy,
+                PinMessage::OcrClose,
+            ))
+            .height(ocr_box::SIZE.height)
+        });
+
         let opacity = self.opacity;
-        let frame_box =
-            container(layers)
-                .width(Fill)
-                .height(Fill)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(if opacity < 0.99 {
-                        Color::TRANSPARENT
-                    } else {
-                        Color::from_rgb8(0x12, 0x12, 0x15)
-                    })),
-                    border: Border {
-                        color: Color::from_rgba8(0xE4, 0xE4, 0xE7, 0.28),
-                        width: 1.0,
-                        radius: Radius::from(0.0),
-                    },
-                    ..Default::default()
-                });
+        let frame_box = container(column![layers, ocr_panel])
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if opacity < 0.99 {
+                    Color::TRANSPARENT
+                } else {
+                    Color::from_rgb8(0x12, 0x12, 0x15)
+                })),
+                border: Border {
+                    color: Color::from_rgba8(0xE4, 0xE4, 0xE7, 0.28),
+                    width: 1.0,
+                    radius: Radius::from(0.0),
+                },
+                ..Default::default()
+            });
 
         mouse_area(frame_box)
             .on_enter(PinMessage::HoverChanged(true))
             .on_exit(PinMessage::HoverChanged(false))
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reticle_core::ColorRgba;
+
+    #[test]
+    fn the_pin_makes_room_for_the_ocr_box_and_shrinks_back() {
+        let frame = Arc::new(RgbaFrame::new_filled(200, 100, ColorRgba::BLACK));
+        let mut app = PinApp {
+            handle: image::Handle::from_rgba(200, 100, frame.pixels.clone()),
+            frame,
+            base_size: Size::new(200.0, 100.0),
+            size: Size::new(200.0, 100.0),
+            zoom: 1.0,
+            opacity: 1.0,
+            hovered: false,
+            shift_down: false,
+            toast: None,
+            config: Config::default(),
+            busy: true,
+            ocr_box: None,
+        };
+        let _ = app.update(PinMessage::OcrFinished(Ok("helo".to_string())));
+        assert!(!app.busy);
+        assert_eq!(
+            app.window_size(),
+            Size::new(ocr_box::SIZE.width, 100.0 + ocr_box::SIZE.height)
+        );
+        let _ = app.update(PinMessage::Resized(Size::new(480.0, 340.0)));
+        let _ = app.update(PinMessage::OcrClose);
+        assert_eq!(app.window_size(), Size::new(200.0, 100.0));
+
+        let resized_by_hand = Size::new(1200.0, 675.0);
+        let _ = app.update(PinMessage::Resized(resized_by_hand));
+        let _ = app.update(PinMessage::OcrFinished(Ok("helo".to_string())));
+        assert_eq!(app.window_size(), resized_by_hand);
     }
 }

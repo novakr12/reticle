@@ -123,12 +123,14 @@ impl App {
     }
 
     pub(super) fn on_ocr_region(&mut self) -> Task<Message> {
-        if self.busy_ocr {
+        if self.busy_ocr || self.ocr_box.is_some() {
             return Task::none();
         }
         self.busy_ocr = true;
+        let _ = self.on_commit_text_input();
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
+        self.ocr_area = crop;
         let hidden: Vec<_> = self
             .doc
             .annotations
@@ -141,19 +143,7 @@ impl App {
                 tokio::task::spawn_blocking(move || {
                     let cropped =
                         render::render_export(&base, crop, &hidden, ExportStyle::default());
-                    let extracted = ocr::extract_text(&cropped)?;
-                    if extracted.is_empty() {
-                        return Err("No text detected".to_string());
-                    }
-                    output::copy_text_to_clipboard(&extracted)
-                        .map_err(|e| format!("Copy failed: {e}"))?;
-                    let lines = extracted.lines().count();
-                    let msg = if lines > 1 {
-                        format!("Copied {lines} lines")
-                    } else {
-                        format!("Copied {} chars", extracted.chars().count())
-                    };
-                    Ok::<String, String>(msg)
+                    ocr_box::read(&cropped)
                 })
                 .await
                 .map_err(|e| e.to_string())?

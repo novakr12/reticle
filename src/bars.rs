@@ -1,5 +1,5 @@
 use iced::alignment::Horizontal;
-use iced::{Rectangle, Size};
+use iced::{Point, Rectangle, Size};
 
 pub const MARGIN: f32 = 14.0;
 pub const GAP: f32 = 8.0;
@@ -46,6 +46,48 @@ pub fn place(size: Size, crop: Rectangle) -> Bars {
         tools: spot(size, crop, true, above, below),
         actions: spot(size, crop, false, below, above),
     }
+}
+
+pub fn beside(size: Size, crop: Rectangle, panel: Size) -> Point {
+    let center_x = crop.x + crop.width / 2.0;
+    let center_y = crop.y + crop.height / 2.0;
+    let spare_below = size.height - crop.y - crop.height - panel.height - 2.0 * GAP;
+    let spare_above = crop.y - panel.height - 2.0 * GAP;
+    let spare_right = size.width - crop.x - crop.width - panel.width - 2.0 * GAP;
+    let spare_left = crop.x - panel.width - 2.0 * GAP;
+    let spots = [
+        (
+            spare_below,
+            Point::new(center_x - panel.width / 2.0, crop.y + crop.height + GAP),
+        ),
+        (
+            spare_above,
+            Point::new(center_x - panel.width / 2.0, crop.y - GAP - panel.height),
+        ),
+        (
+            spare_right,
+            Point::new(crop.x + crop.width + GAP, center_y - panel.height / 2.0),
+        ),
+        (
+            spare_left,
+            Point::new(crop.x - GAP - panel.width, center_y - panel.height / 2.0),
+        ),
+    ];
+    let mut chosen = 0usize;
+    for (idx, (spare, _)) in spots.iter().enumerate() {
+        if *spare >= 0.0 {
+            chosen = idx;
+            break;
+        }
+        if *spare > spots[chosen].0 {
+            chosen = idx;
+        }
+    }
+    let spot = spots[chosen].1;
+    Point::new(
+        spot.x.clamp(0.0, (size.width - panel.width).max(0.0)),
+        spot.y.clamp(0.0, (size.height - panel.height).max(0.0)),
+    )
 }
 
 fn spot(size: Size, crop: Rectangle, top: bool, own: f32, other: f32) -> Spot {
@@ -123,5 +165,49 @@ mod tests {
         let screen = placed(0.0, 0.0, 1920.0, 1080.0);
         assert!(screen.tools.covers && screen.actions.covers && screen.covers());
         assert!(!left_window.covers());
+    }
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+        Rectangle {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn panel() -> Size {
+        Size::new(480.0, 240.0)
+    }
+
+    #[test]
+    fn panel_sits_below_then_above_then_beside_the_crop() {
+        let panel = panel();
+        assert_eq!(
+            beside(SCREEN, rect(400.0, 100.0, 900.0, 200.0), panel),
+            Point::new(610.0, 308.0)
+        );
+        assert_eq!(
+            beside(SCREEN, rect(400.0, 700.0, 900.0, 380.0), panel),
+            Point::new(610.0, 452.0)
+        );
+        assert_eq!(
+            beside(SCREEN, rect(0.0, 0.0, 850.0, 1080.0), panel),
+            Point::new(858.0, 420.0)
+        );
+        assert_eq!(
+            beside(SCREEN, rect(1070.0, 0.0, 850.0, 1080.0), panel),
+            Point::new(582.0, 420.0)
+        );
+    }
+
+    #[test]
+    fn panel_stays_on_screen_for_a_full_screen_crop() {
+        let panel = panel();
+        let spot = beside(SCREEN, rect(0.0, 0.0, 1920.0, 1080.0), panel);
+        assert_eq!(spot, Point::new(720.0, 840.0));
+        assert!(spot.x >= 0.0 && spot.y >= 0.0);
+        assert!(spot.x + panel.width <= SCREEN.width);
+        assert!(spot.y + panel.height <= SCREEN.height);
     }
 }

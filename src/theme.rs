@@ -1,6 +1,6 @@
 use iced::border::Radius;
 use iced::theme::{self as iced_theme, Palette as IcedPalette};
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, text_editor, text_input};
 use iced::{Background, Border, Color, Shadow, Theme};
 use reticle_core::ColorRgba;
 use std::sync::Arc;
@@ -296,6 +296,27 @@ pub fn form_input() -> impl Fn(&Theme, text_input::Status) -> text_input::Style 
             placeholder: with_alpha(MUTED, 0.62),
             value: TEXT,
             selection: ACCENT_SOFT,
+        }
+    }
+}
+
+pub fn text_box() -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |_, status| {
+        let focused = matches!(status, text_editor::Status::Focused { .. });
+        text_editor::Style {
+            background: Background::Color(INPUT_BG),
+            border: Border {
+                color: if focused {
+                    with_alpha(ACCENT, 0.65)
+                } else {
+                    BORDER
+                },
+                width: 1.0,
+                radius: Radius::from(7.0),
+            },
+            placeholder: with_alpha(MUTED, 0.62),
+            value: TEXT,
+            selection: with_alpha(ACCENT, 0.28),
         }
     }
 }

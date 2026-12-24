@@ -4,6 +4,7 @@ mod app;
 mod bars;
 mod canvas;
 mod icons;
+mod ocr_box;
 mod pin;
 #[cfg(target_os = "linux")]
 mod recorder;
