@@ -15,6 +15,7 @@ use std::sync::Arc;
 const HANDLE_HIT_PX: f32 = 10.0;
 const LOUPE_GRID: i32 = 9;
 const LOUPE_CELL: f32 = 11.0;
+const EDGE_REACH: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeHandle {
@@ -216,6 +217,10 @@ impl ReticleCanvas<'_> {
     fn dragged_shape(&self, start: Point, current: Point) -> Option<AnnotationKind> {
         let area = Rect::from_points(start, current)
             .clamp_to(self.base_frame.width, self.base_frame.height);
+        let is_line = matches!(self.active_tool, ToolKind::Arrow | ToolKind::Highlight);
+        if !is_line && (area.w < 1.0 || area.h < 1.0) {
+            return None;
+        }
         Some(match self.active_tool {
             ToolKind::Arrow => AnnotationKind::Arrow {
                 start,
@@ -462,6 +467,7 @@ impl ReticleCanvas<'_> {
         img_pt: Point,
         snap_thresh: f32,
     ) -> Option<canvas::Action<Message>> {
+        let area = self.doc.crop.unwrap_or_else(|| self.base_frame.full_rect());
         let snap_active = self.snap_enabled && !state.alt_down;
         if let Some(drag) = state.drag.as_mut() {
             match drag {
@@ -489,18 +495,18 @@ impl ReticleCanvas<'_> {
                     }
                 }
                 DragState::DrawingShape { start, current } => {
-                    *current = if state.shift_down {
-                        let raw = match self.active_tool {
+                    let raw = if state.shift_down {
+                        match self.active_tool {
                             ToolKind::Rect => constrain_square(*start, img_pt),
                             ToolKind::Arrow | ToolKind::Highlight => {
                                 constrain_angle_45(*start, img_pt)
                             }
                             _ => img_pt,
-                        };
-                        clamp_point(raw, self.base_frame.width, self.base_frame.height)
+                        }
                     } else {
                         img_pt
                     };
+                    *current = clamp_into(raw, area);
                 }
                 DragState::ResizingCrop {
                     handle,
@@ -530,13 +536,23 @@ impl ReticleCanvas<'_> {
                     );
                 }
                 DragState::MovingAnnotation {
+                    id,
                     start,
                     current_dx,
                     current_dy,
-                    ..
                 } => {
-                    *current_dx = img_pt.x - start.x;
-                    *current_dy = img_pt.y - start.y;
+                    if let Some(ann) = self.doc.annotations.iter().find(|a| a.id == *id) {
+                        let b = ann.bounds();
+                        *current_dx = (img_pt.x - start.x)
+                            .clamp((area.x - b.x).min(0.0), (area.right() - b.right()).max(0.0));
+                        *current_dy = (img_pt.y - start.y).clamp(
+                            (area.y - b.y).min(0.0),
+                            (area.bottom() - b.bottom()).max(0.0),
+                        );
+                    } else {
+                        *current_dx = img_pt.x - start.x;
+                        *current_dy = img_pt.y - start.y;
+                    }
                 }
                 DragState::DrawingFreehand { points } => {
                     if points.last().is_none_or(|p| p.distance_to(img_pt) >= 2.0) {
@@ -701,9 +717,13 @@ impl ReticleCanvas<'_> {
             | ToolKind::Pixelate
             | ToolKind::Blur
             | ToolKind::Censor => {
+                if !crop.expand(EDGE_REACH / tf.scale).contains(img_pt) {
+                    return None;
+                }
+                let start = clamp_into(img_pt, crop);
                 state.drag = Some(DragState::DrawingShape {
-                    start: img_pt,
-                    current: img_pt,
+                    start,
+                    current: start,
                 });
                 Some(canvas::Action::request_redraw().and_capture())
             }
@@ -1100,6 +1120,14 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
             {
                 return mouse::Interaction::Grab;
             }
+        }
+        if let Some(crop) = self.doc.crop
+            && self.active_tool != ToolKind::Select
+            && !crop
+                .expand(EDGE_REACH / tf.scale)
+                .contains(tf.to_image(cursor_pos))
+        {
+            return mouse::Interaction::default();
         }
         match self.active_tool {
             ToolKind::Text => mouse::Interaction::Text,
@@ -1625,6 +1653,13 @@ fn clamp_point(p: Point, max_w: u32, max_h: u32) -> Point {
     Point::new(p.x.clamp(0.0, max_w as f32), p.y.clamp(0.0, max_h as f32))
 }
 
+fn clamp_into(p: Point, area: Rect) -> Point {
+    Point::new(
+        p.x.clamp(area.x, area.right()),
+        p.y.clamp(area.y, area.bottom()),
+    )
+}
+
 fn constrain_square(start: Point, current: Point) -> Point {
     let dx = current.x - start.x;
     let dy = current.y - start.y;
@@ -1822,7 +1857,7 @@ mod tests {
 
     #[test]
     fn clicks_outside_the_selection_add_nothing() {
-        for tool in [ToolKind::Callout, ToolKind::Text, ToolKind::Freehand] {
+        for tool in ToolKind::ALL.into_iter().filter(|t| *t != ToolKind::Select) {
             let reacts_at = |x, y| {
                 let mut state = CanvasState::default();
                 let message = send(
@@ -1837,6 +1872,103 @@ mod tests {
             assert!(!reacts_at(20.0, 20.0), "{tool:?}");
             assert!(reacts_at(150.0, 150.0), "{tool:?}");
         }
+    }
+
+    #[test]
+    fn shapes_stay_inside_the_selection() {
+        let mut state = CanvasState::default();
+        let mut press_and_drag = |event, at| {
+            send(
+                ToolKind::Censor,
+                Rect::new(100.0, 100.0, 100.0, 100.0),
+                &mut state,
+                event,
+                mouse::Cursor::Available(at),
+            )
+        };
+        press_and_drag(
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            IcedPoint::new(95.0, 95.0),
+        );
+        press_and_drag(
+            mouse::Event::CursorMoved {
+                position: IcedPoint::new(300.0, 250.0),
+            },
+            IcedPoint::new(300.0, 250.0),
+        );
+        let message = press_and_drag(
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+            IcedPoint::new(300.0, 250.0),
+        );
+        assert!(matches!(
+            message,
+            Some(Message::AddAnnotation(AnnotationKind::Censor { rect }))
+                if rect == Rect::new(100.0, 100.0, 100.0, 100.0)
+        ));
+    }
+
+    #[test]
+    fn dragging_along_the_outside_edge_adds_nothing() {
+        let mut state = CanvasState::default();
+        let mut drag_at = |event, y| {
+            send(
+                ToolKind::Censor,
+                Rect::new(100.0, 100.0, 100.0, 100.0),
+                &mut state,
+                event,
+                mouse::Cursor::Available(IcedPoint::new(95.0, y)),
+            )
+        };
+        drag_at(mouse::Event::ButtonPressed(mouse::Button::Left), 120.0);
+        let position = IcedPoint::new(95.0, 180.0);
+        drag_at(mouse::Event::CursorMoved { position }, 180.0);
+        let message = drag_at(mouse::Event::ButtonReleased(mouse::Button::Left), 180.0);
+        assert!(matches!(message, Some(Message::ShowBars)));
+    }
+
+    #[test]
+    fn a_moved_edit_stays_inside_the_selection() {
+        let frame = Arc::new(RgbaFrame::new_filled(400, 300, ColorRgba::BLACK));
+        let snap_map = SnapMap::default();
+        let mut doc = Document::new(Some(Rect::new(100.0, 100.0, 100.0, 100.0)));
+        doc.push_annotation(
+            ColorRgba::RED,
+            4.0,
+            AnnotationKind::Censor {
+                rect: Rect::new(120.0, 120.0, 30.0, 30.0),
+            },
+        );
+        let mut state = CanvasState::default();
+        let mut drive = |event, at| {
+            send_over(
+                &frame,
+                &snap_map,
+                &doc,
+                ToolKind::Select,
+                &mut state,
+                event,
+                mouse::Cursor::Available(at),
+            )
+        };
+        drive(
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            IcedPoint::new(130.0, 130.0),
+        );
+        drive(
+            mouse::Event::CursorMoved {
+                position: IcedPoint::new(390.0, 20.0),
+            },
+            IcedPoint::new(390.0, 20.0),
+        );
+        let message = drive(
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+            IcedPoint::new(390.0, 20.0),
+        );
+        assert!(matches!(
+            message,
+            Some(Message::TranslateAnnotation { dx, dy, .. })
+                if dx == 50.0 && dy == -20.0
+        ));
     }
 
     #[test]

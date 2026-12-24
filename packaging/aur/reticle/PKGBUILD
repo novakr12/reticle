@@ -1,5 +1,5 @@
 pkgname=reticle
-pkgver=0.1.12
+pkgver=0.1.13
 pkgrel=1
 pkgdesc='Fast screenshot, annotation, OCR, and pinned preview tool'
 arch=('x86_64' 'aarch64')

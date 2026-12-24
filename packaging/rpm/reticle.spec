@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.12
+Version:        0.1.13
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -81,6 +81,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Thu Dec 24 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.13-1
+- Edits can no longer be drawn or moved outside the selection
+
 * Thu Dec 24 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.12-1
 - OCR opens a box with the text, so you can fix mistakes before copying it
 
