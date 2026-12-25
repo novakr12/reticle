@@ -1,6 +1,12 @@
-# Reticle
+<p align="center">
+  <img src="assets/reticle.svg" width="96" alt="Reticle logo">
+</p>
+
+<h1 align="center">Reticle</h1>
 
 Fast, lightweight, local-first screenshot, annotation, OCR, and pinned preview tool for Linux (Wayland) and Windows.
+
+![Reticle with an arrow, a text label, a box and a censor bar on a selected region](screenshots/annotate.png)
 
 ## Features
 

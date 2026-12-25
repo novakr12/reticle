@@ -4,5 +4,6 @@
 *.jpg
 *.jpeg
 *.webp
+!/screenshots/*.png
 .DS_Store
 __pycache__/
