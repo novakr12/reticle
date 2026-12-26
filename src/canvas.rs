@@ -1972,6 +1972,105 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_below_the_smallest_size_keeps_the_selection() {
+        let crop = Rect::new(100.0, 100.0, 100.0, 100.0);
+        for handle in ResizeHandle::ALL {
+            let released_near_the_far_side = |gap: f32| {
+                let mut state = CanvasState::default();
+                let from = handle.position(crop);
+                let far = Point::new(300.0 - from.x, 300.0 - from.y);
+                let to = Point::new(
+                    far.x + gap * (from.x - far.x).signum(),
+                    far.y + gap * (from.y - far.y).signum(),
+                );
+                let mut at = |event, p: Point| {
+                    let cursor = mouse::Cursor::Available(IcedPoint::new(p.x, p.y));
+                    send(ToolKind::Select, crop, &mut state, event, cursor)
+                };
+                at(mouse::Event::ButtonPressed(mouse::Button::Left), from);
+                let position = IcedPoint::new(to.x, to.y);
+                at(mouse::Event::CursorMoved { position }, to);
+                at(mouse::Event::ButtonReleased(mouse::Button::Left), to)
+            };
+            assert!(
+                matches!(released_near_the_far_side(3.0), Some(Message::ShowBars)),
+                "{handle:?}"
+            );
+            assert!(
+                matches!(
+                    released_near_the_far_side(10.0),
+                    Some(Message::SetCrop(Some(r))) if r.w.min(r.h) == 10.0
+                ),
+                "{handle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tiny_drag_selects_nothing() {
+        let frame = Arc::new(RgbaFrame::new_filled(400, 300, ColorRgba::BLACK));
+        let doc = Document::new(None);
+        let released_at = |x, y| {
+            let mut state = CanvasState::default();
+            let mut at = |event, position| {
+                send_over(
+                    &frame,
+                    &SnapMap::default(),
+                    &doc,
+                    ToolKind::Select,
+                    &mut state,
+                    event,
+                    mouse::Cursor::Available(position),
+                )
+            };
+            at(
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                IcedPoint::new(50.0, 50.0),
+            );
+            let position = IcedPoint::new(x, y);
+            at(mouse::Event::CursorMoved { position }, position);
+            at(mouse::Event::ButtonReleased(mouse::Button::Left), position)
+        };
+        assert!(matches!(released_at(52.0, 53.0), Some(Message::ShowBars)));
+        assert!(matches!(released_at(150.0, 53.0), Some(Message::ShowBars)));
+        assert!(matches!(
+            released_at(150.0, 90.0),
+            Some(Message::SetCrop(Some(r))) if r == Rect::new(50.0, 50.0, 100.0, 40.0)
+        ));
+    }
+
+    #[test]
+    fn a_right_click_during_a_drag_only_ends_the_drag() {
+        let crop = Rect::new(100.0, 100.0, 100.0, 100.0);
+        let mut state = CanvasState {
+            drag: Some(DragState::MovingCrop {
+                start: Point::new(150.0, 150.0),
+                orig: crop,
+                current: crop.translate(20.0, 0.0),
+            }),
+            ..CanvasState::default()
+        };
+        let cursor = mouse::Cursor::Available(IcedPoint::new(170.0, 150.0));
+        let pressed = send(
+            ToolKind::Select,
+            crop,
+            &mut state,
+            mouse::Event::ButtonPressed(mouse::Button::Right),
+            cursor,
+        );
+        assert!(matches!(pressed, Some(Message::ShowBars)));
+        assert!(state.drag.is_none());
+        let released = send(
+            ToolKind::Select,
+            crop,
+            &mut state,
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+            cursor,
+        );
+        assert!(released.is_none());
+    }
+
+    #[test]
     fn constrain_square_matches_max_axis() {
         let start = Point::new(10.0, 20.0);
         let p = constrain_square(start, Point::new(60.0, 40.0));

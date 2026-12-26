@@ -227,6 +227,21 @@ mod tests {
     }
 
     #[test]
+    fn pictures_saved_in_the_same_second_do_not_replace_each_other() {
+        let dir = std::env::temp_dir().join(format!("reticle-same-second-{}", std::process::id()));
+        let saved = [b"one", b"two", b"six"]
+            .map(|bytes| (save_png(bytes, &dir, None).expect("save"), bytes));
+        let kept: Vec<_> = saved
+            .iter()
+            .map(|(path, _)| fs::read(path).expect("read"))
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(kept[0], b"one");
+        assert_eq!(kept[1], b"two");
+        assert_eq!(kept[2], b"six");
+    }
+
+    #[test]
     fn after_save_args_substitutes_and_appends_file() {
         let file = Path::new("/tmp/shot.png");
 

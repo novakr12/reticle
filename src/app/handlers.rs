@@ -128,9 +128,21 @@ impl App {
         }
         self.busy_ocr = true;
         let _ = self.on_commit_text_input();
+        self.ocr_area = self.effective_crop();
+        let picture = self.ocr_picture();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || ocr_box::read(&picture()))
+                    .await
+                    .map_err(|e| e.to_string())?
+            },
+            Message::OcrFinished,
+        )
+    }
+
+    pub(super) fn ocr_picture(&self) -> impl FnOnce() -> RgbaFrame + Send + use<> {
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
-        self.ocr_area = crop;
         let hidden: Vec<_> = self
             .doc
             .annotations
@@ -138,18 +150,7 @@ impl App {
             .filter(|ann| ann.kind.hides_pixels())
             .cloned()
             .collect();
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let cropped =
-                        render::render_export(&base, crop, &hidden, ExportStyle::default());
-                    ocr_box::read(&cropped)
-                })
-                .await
-                .map_err(|e| e.to_string())?
-            },
-            Message::OcrFinished,
-        )
+        move || render::render_export(&base, crop, &hidden, ExportStyle::default())
     }
 
     pub(super) fn on_pin_image(&mut self) -> Task<Message> {

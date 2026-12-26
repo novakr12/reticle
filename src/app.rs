@@ -1718,6 +1718,50 @@ mod tests {
     }
 
     #[test]
+    fn text_recognition_never_sees_what_is_hidden() {
+        let hidden = Rect::new(100.0, 60.0, 80.0, 40.0);
+        for tool in ["censor", "pixelate", "blur"] {
+            let kind = match tool {
+                "censor" => AnnotationKind::Censor { rect: hidden },
+                "pixelate" => AnnotationKind::Pixelate {
+                    rect: hidden,
+                    block_size: 16,
+                },
+                _ => AnnotationKind::Blur {
+                    rect: hidden,
+                    radius: 16,
+                },
+            };
+            let mut app = test_app(Config::default());
+            let mut stripes = RgbaFrame::new_filled(400, 300, ColorRgba::BLACK);
+            for (at, pixel) in stripes.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                pixel[..3].fill(if at % 4 < 2 { 0 } else { 255 });
+            }
+            app.base_frame = Arc::new(stripes);
+            let _ = app.update(Message::SetCrop(Some(Rect::new(80.0, 40.0, 200.0, 100.0))));
+            let _ = app.update(Message::AddAnnotation(kind));
+            let _ = app.update(Message::AddAnnotation(AnnotationKind::Rect {
+                rect: Rect::new(200.0, 60.0, 40.0, 40.0),
+            }));
+
+            let picture = app.ocr_picture()();
+            assert_eq!((picture.width, picture.height), (200, 100));
+            for y in 0..100 {
+                for x in 0..200 {
+                    let seen = picture.pixel_at(x, y).unwrap();
+                    let original = app.base_frame.pixel_at(x + 80, y + 40).unwrap();
+                    let at = Point::new((x + 80) as f32 + 0.5, (y + 40) as f32 + 0.5);
+                    if hidden.contains(at) {
+                        assert!(seen[0] < 192, "{tool} shows {x}, {y}");
+                    } else {
+                        assert_eq!(seen, original, "{tool} changed {x}, {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ocr_failure_leaves_the_box_closed_with_an_error_toast() {
         let mut app = test_app(Config::default());
         let _ = app.update(Message::OcrFinished(Err("No text detected".to_string())));
@@ -1727,6 +1771,97 @@ mod tests {
                 .as_ref()
                 .is_some_and(|t| t.is_error && t.text == "No text detected")
         );
+    }
+
+    #[test]
+    fn keys_typed_into_a_label_do_nothing_else() {
+        let mut app = app_with_typed_label();
+        let _ = app.update(Message::AddAnnotation(AnnotationKind::Censor {
+            rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+        }));
+        app.selected_annotation = Some(app.doc.annotations[0].id);
+        let tool = app.active_tool;
+        for key in [
+            Key::Character("c".into()),
+            Key::Character("o".into()),
+            Key::Character("s".into()),
+            Key::Named(Named::Backspace),
+            Key::Named(Named::Delete),
+            Key::Named(Named::Enter),
+        ] {
+            let _ = app.handle_key_pressed(key, keyboard::Modifiers::empty());
+        }
+        assert!(
+            app.pending_text
+                .as_ref()
+                .is_some_and(|(_, typed)| typed == "hello")
+        );
+        assert_eq!(app.doc.annotations.len(), 1);
+        assert_eq!(app.active_tool, tool);
+        assert!(!app.busy_ocr);
+        assert!(!app.busy_export);
+        assert!(app.snap_enabled);
+    }
+
+    #[test]
+    fn a_failed_export_keeps_the_editor_open() {
+        for result in [
+            Message::ExportFinished {
+                result: Err("disk full".to_string()),
+                exit_after: true,
+            },
+            Message::PinFinished(Err("disk full".to_string())),
+        ] {
+            let mut app = test_app(Config::default());
+            let _ = app.update(Message::AddAnnotation(AnnotationKind::Censor {
+                rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+            }));
+            app.busy_export = true;
+            let task = app.update(result);
+            assert_eq!(task.units(), 0);
+            assert!(!app.busy_export);
+            let toast = app.toast.as_ref().expect("a toast");
+            assert!(toast.is_error);
+            assert_eq!(toast.text, "disk full");
+            assert_eq!(app.doc.annotations.len(), 1);
+        }
+        let mut app = test_app(Config::default());
+        let task = app.update(Message::ExportFinished {
+            result: Ok("Saved".to_string()),
+            exit_after: true,
+        });
+        assert_eq!(task.units(), 1);
+    }
+
+    #[test]
+    fn the_preview_hides_and_shows_an_area_with_undo_and_redo() {
+        let mut app = test_app(Config::default());
+        let white = ColorRgba::rgb(255, 255, 255);
+        app.base_frame = Arc::new(RgbaFrame::new_filled(400, 300, white));
+        app.rebuild_display_handle();
+        let shown = |app: &App| match &app.display_tiles[0][0].handle {
+            image::Handle::Rgba { pixels, width, .. } => {
+                let at = (20 * *width as usize + 20) * 4;
+                pixels[at]
+            }
+            _ => panic!("no pixels"),
+        };
+        assert_eq!(shown(&app), 255);
+        for (message, red) in [
+            (
+                Message::AddAnnotation(AnnotationKind::Censor {
+                    rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+                }),
+                0,
+            ),
+            (Message::Undo, 255),
+            (Message::Redo, 0),
+            (Message::ClearAnnotations, 255),
+            (Message::Undo, 0),
+        ] {
+            let _ = app.update(message);
+            assert_eq!(shown(&app), red);
+        }
     }
 
     #[test]

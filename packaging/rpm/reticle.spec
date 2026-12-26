@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.13
+Version:        0.1.14
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -22,6 +22,13 @@ BuildRequires:  desktop-file-utils
 BuildRequires:  zstd
 
 Requires:       hicolor-icon-theme
+Requires:       libX11
+Requires:       libX11-xcb
+Requires:       libXcursor
+Requires:       libXi
+Requires:       libxkbcommon
+Requires:       libxkbcommon-x11
+Requires:       libwayland-client
 Recommends:     wl-clipboard
 Recommends:     tesseract-libs
 Recommends:     tesseract-langpack-eng
@@ -81,6 +88,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.14-1
+- Packages now list every window library the app needs, so it also starts on a minimal system
+
 * Thu Dec 24 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.13-1
 - Edits can no longer be drawn or moved outside the selection
 
