@@ -2,6 +2,9 @@ use super::{Axis, BoxSource, DetectedBox, outer_edge};
 use crate::{Rect, RgbaFrame};
 use std::collections::HashMap;
 
+// Frozen calibration constants: see the module docs in `detect.rs` before
+// touching any of them. They are tuned for the 90/10 operating point, not for
+// one particular app's theme.
 const SAME_COLOR: u8 = 2;
 const MIN_RUN: u32 = 4;
 const CORNER_AREA: f32 = 1.0 - std::f32::consts::FRAC_PI_4;
@@ -14,28 +17,36 @@ pub(super) struct ColorRun {
 }
 
 pub(super) fn color_runs(frame: &RgbaFrame) -> Vec<ColorRun> {
-    let mut runs = Vec::new();
     let row_bytes = frame.width as usize * 4;
+    let mut runs = Vec::with_capacity(frame.height as usize);
     for (y, row) in frame.pixels.chunks_exact(row_bytes).enumerate() {
-        let mut start = 0;
+        let mut start = 0u32;
         let mut color = [row[0], row[1], row[2]];
-        for x in 1..=frame.width {
-            let next = row
-                .get(x as usize * 4..x as usize * 4 + 3)
-                .map(|px| [px[0], px[1], px[2]]);
-            if next.is_some_and(|next| same_color(next, color)) {
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate().skip(1) {
+            let next = [px[0], px[1], px[2]];
+            if same_color(next, color) {
                 continue;
             }
-            if x - start >= MIN_RUN {
+            let end = x as u32;
+            if end - start >= MIN_RUN {
                 runs.push(ColorRun {
                     y: y as u32,
                     start,
-                    end: x,
+                    end,
                     color,
                 });
             }
-            start = x;
-            color = next.unwrap_or(color);
+            start = end;
+            color = next;
+        }
+        let end = frame.width;
+        if end - start >= MIN_RUN {
+            runs.push(ColorRun {
+                y: y as u32,
+                start,
+                end,
+                color,
+            });
         }
     }
     runs
@@ -109,28 +120,47 @@ impl Area {
             return None;
         }
 
-        let half = self.rows.len() / 2;
-        let from_left: Vec<f32> = self.rows.iter().map(|r| (r.start - left) as f32).collect();
-        let from_right: Vec<f32> = self.rows.iter().map(|r| (right - r.end) as f32).collect();
+        // Walk all four corners in place instead of materialising scratch vectors.
+        // `upper` corners read their rows top-down and `lower` corners bottom-up, so
+        // `corner_gap`'s row index always counts inward from the box edge.
+        let len = self.rows.len();
+        let half = len / 2;
         let mut largest = 0.0_f32;
         let mut fitting = 0;
-        for gaps in [&from_left, &from_right] {
-            let upper: Vec<f32> = gaps[..half].to_vec();
-            let lower: Vec<f32> = gaps[half..].iter().rev().copied().collect();
-            for corner in [upper, lower] {
-                let radius = (corner.iter().sum::<f32>() / CORNER_AREA).sqrt();
+        for from_left in [true, false] {
+            let gap = |row: AreaRow| -> f32 {
+                if from_left {
+                    (row.start - left) as f32
+                } else {
+                    (right - row.end) as f32
+                }
+            };
+            for upper in [true, false] {
+                let count = if upper { half } else { len - half };
+                let row_at = |i: usize| -> AreaRow {
+                    if upper {
+                        self.rows[i]
+                    } else {
+                        self.rows[len - 1 - i]
+                    }
+                };
+                let mut total = 0.0_f32;
+                for i in 0..count {
+                    total += gap(row_at(i));
+                }
+                let radius = (total / CORNER_AREA).sqrt();
                 if radius > w.min(h) * 0.5 + 2.0 {
                     return None;
                 }
                 largest = largest.max(radius);
-                fitting += corner
-                    .iter()
-                    .enumerate()
-                    .filter(|(row, gap)| (corner_gap(radius, *row) - **gap).abs() <= 2.0)
-                    .count();
+                for i in 0..count {
+                    if (corner_gap(radius, i) - gap(row_at(i))).abs() <= 2.0 {
+                        fitting += 1;
+                    }
+                }
             }
         }
-        (fitting * 10 >= self.rows.len() * 2 * 9)
+        (fitting * 10 >= len * 2 * 9)
             .then(|| (Rect::new(left as f32, self.top as f32, w, h), largest))
     }
 }
@@ -145,7 +175,11 @@ pub(super) fn corner_gap(radius: f32, row: usize) -> f32 {
 }
 
 pub(super) fn detect_filled_boxes(frame: &RgbaFrame) -> Vec<DetectedBox> {
-    if frame.width == 0 || frame.pixels.len() < frame.width as usize * frame.height as usize * 4 {
+    // Degenerate frames: nothing to scan (also keeps `color_runs` off zero strides).
+    if frame.width == 0 || frame.height == 0 {
+        return Vec::new();
+    }
+    if frame.pixels.len() < frame.width as usize * frame.height as usize * 4 {
         return Vec::new();
     }
     let runs = color_runs(frame);

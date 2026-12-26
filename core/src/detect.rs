@@ -1,3 +1,15 @@
+//! Pixel-heuristic UI box detection, edge extraction, and snapping.
+//!
+//! Every heuristic threshold in here is **frozen** at its calibrated 90/10
+//! operating point: edge contrast (`EDGE_DIFF`), the filled-box colour
+//! tolerance and row-fill/corner-fit tests in `filled.rs`, and the box
+//! deduplication radius. They were calibrated to find ~90% of real UI boxes
+//! while keeping false positives near 10%, so please do not retune them to
+//! chase individual app theme quirks — a change that wins on one theme
+//! reliably costs boxes somewhere else. The leftover edge cases are covered by
+//! exact OS window geometry (`os.rs`) plus the manual crop/snap fallback in the
+//! UI, both of which are deterministic and theme independent.
+
 use crate::{Point, Rect, RgbaFrame};
 use filled::detect_filled_boxes;
 use os::detect_os_windows;
@@ -74,45 +86,44 @@ impl EdgeGrid {
 
         // Full-resolution 1px adjacent RGB max-diff, max-pooled into (sw, sh) so
         // odd-coordinate 1px borders and subtle dark-mode panel seams are never skipped.
+        // Rows/columns are walked per pooled cell so no division is needed per pixel:
+        // pooled cell `gx` owns full-res columns `gx * s .. (gx + 1) * s` (clipped to
+        // the frame, and never column 0, which has no left neighbour).
         let pixels = &frame.pixels;
         let row_bytes = fw * 4;
-        for fy in 1..fh {
+        let fy_end = (sh * s).min(fh);
+        for fy in 1..fy_end {
             let gy = fy / s;
-            if gy >= sh {
-                break;
-            }
             let cur_row = fy * row_bytes;
             let up_row = (fy - 1) * row_bytes;
             let dst_row = gy * sw;
-            for fx in 1..fw {
-                let gx = fx / s;
-                if gx >= sw {
-                    break;
-                }
-                let ci = cur_row + fx * 4;
-                let ui = up_row + fx * 4;
-                let li = ci - 4;
-                if ci + 2 >= pixels.len() {
-                    break;
-                }
-                let cr = pixels[ci];
-                let cg = pixels[ci + 1];
-                let cb = pixels[ci + 2];
+            'cols: for gx in 0..sw {
+                for fx in (gx * s).max(1)..((gx + 1) * s).min(fw) {
+                    let ci = cur_row + fx * 4;
+                    let ui = up_row + fx * 4;
+                    let li = ci - 4;
+                    if ci + 2 >= pixels.len() {
+                        break 'cols;
+                    }
+                    let cr = pixels[ci];
+                    let cg = pixels[ci + 1];
+                    let cb = pixels[ci + 2];
 
-                let gh = cr
-                    .abs_diff(pixels[ui])
-                    .max(cg.abs_diff(pixels[ui + 1]))
-                    .max(cb.abs_diff(pixels[ui + 2]));
-                if gh >= EDGE_DIFF {
-                    h_edge[dst_row + gx] = 1;
-                }
+                    let gh = cr
+                        .abs_diff(pixels[ui])
+                        .max(cg.abs_diff(pixels[ui + 1]))
+                        .max(cb.abs_diff(pixels[ui + 2]));
+                    if gh >= EDGE_DIFF {
+                        h_edge[dst_row + gx] = 1;
+                    }
 
-                let gv = cr
-                    .abs_diff(pixels[li])
-                    .max(cg.abs_diff(pixels[li + 1]))
-                    .max(cb.abs_diff(pixels[li + 2]));
-                if gv >= EDGE_DIFF {
-                    v_edge[dst_row + gx] = 1;
+                    let gv = cr
+                        .abs_diff(pixels[li])
+                        .max(cg.abs_diff(pixels[li + 1]))
+                        .max(cb.abs_diff(pixels[li + 2]));
+                    if gv >= EDGE_DIFF {
+                        v_edge[dst_row + gx] = 1;
+                    }
                 }
             }
         }
@@ -514,13 +525,13 @@ impl EdgeGrid {
         let min_v_edge_len = (self.sh / 10).max(20);
         let min_h_edge_len = (self.sw / 10).max(20);
 
-        let mut v_edges = Vec::new();
+        let mut v_edges = Vec::with_capacity(v_segs.len());
         for seg in &v_segs {
             if seg.len() >= min_v_edge_len {
                 v_edges.push(self.real_edge(frame, Axis::X, *seg));
             }
         }
-        let mut h_edges = Vec::new();
+        let mut h_edges = Vec::with_capacity(h_segs.len());
         for seg in &h_segs {
             if seg.len() >= min_h_edge_len {
                 h_edges.push(self.real_edge(frame, Axis::Y, *seg));
@@ -726,12 +737,10 @@ impl SnapMap {
     /// Return all detected boxes enclosing `p` (combining OS windows, global UI boxes,
     /// and on-demand cursor-local raycast boxes), deduplicated and sorted smallest-first.
     pub fn boxes_at(&self, p: Point) -> Vec<DetectedBox> {
-        let mut candidates: Vec<DetectedBox> = self
-            .boxes
-            .iter()
-            .filter(|b| b.rect.contains(p))
-            .cloned()
-            .collect();
+        // `filter().cloned().collect()` has no size hint, so reserve up front:
+        // the enclosing boxes from the grid are few and the hit rate is high.
+        let mut candidates: Vec<DetectedBox> = Vec::with_capacity(self.boxes.len());
+        candidates.extend(self.boxes.iter().filter(|b| b.rect.contains(p)).cloned());
         if let Some(ref grid) = self.grid {
             candidates.extend(grid.enclosing_boxes_at(p));
         }
@@ -748,7 +757,7 @@ impl SnapMap {
 }
 
 fn dedup_and_sort_boxes(candidates: Vec<DetectedBox>, tol: f32) -> Vec<DetectedBox> {
-    let mut deduped: Vec<DetectedBox> = Vec::new();
+    let mut deduped: Vec<DetectedBox> = Vec::with_capacity(candidates.len());
     for cand in candidates {
         if let Some(existing) = deduped
             .iter_mut()
@@ -886,7 +895,7 @@ pub fn detect_visual_boxes(frame: &RgbaFrame) -> Vec<DetectedBox> {
 }
 
 fn extract_h_segments(h_edge: &[u8], sw: usize, sh: usize, min_len: usize) -> Vec<Seg> {
-    let mut segs = Vec::new();
+    let mut segs = Vec::with_capacity(sh);
     for y in 1..sh - 1 {
         let row = y * sw;
         let mut x = 0;
@@ -924,7 +933,7 @@ fn extract_h_segments(h_edge: &[u8], sw: usize, sh: usize, min_len: usize) -> Ve
 }
 
 fn extract_v_segments(v_edge: &[u8], sw: usize, sh: usize, min_len: usize) -> Vec<Seg> {
-    let mut segs = Vec::new();
+    let mut segs = Vec::with_capacity(sw);
     for x in 1..sw - 1 {
         let mut y = 0;
         while y < sh {
@@ -962,7 +971,7 @@ fn extract_v_segments(v_edge: &[u8], sw: usize, sh: usize, min_len: usize) -> Ve
 
 fn cluster_segments(mut segs: Vec<Seg>, pos_tol: usize) -> Vec<Seg> {
     segs.sort_by_key(|s| (s.pos, s.start));
-    let mut out: Vec<Seg> = Vec::new();
+    let mut out: Vec<Seg> = Vec::with_capacity(segs.len());
     for seg in segs {
         let merged = out.iter_mut().find(|existing| {
             if existing.pos.abs_diff(seg.pos) > pos_tol {
