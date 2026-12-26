@@ -1,5 +1,6 @@
 use super::*;
 use crate::ColorRgba;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use super::os::{FrameMap, hyprland_boxes};
@@ -550,5 +551,202 @@ fn faint_boxes_are_found() {
         approx_box(first, 300.0, 300.0, 200.0, 60.0, 1.0),
         "faint box not found: {:?}",
         first.rect
+    );
+}
+
+/// Tiny deterministic xorshift64 PRNG: reproducible fuzz frames with no
+/// dev-dependency and no `rand` version churn.
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+/// Noisy but structured frame: coarse colour blocks give the heuristics real
+/// runs and 1px edges to find, per-pixel jitter keeps them honest.
+fn noisy_frame(width: u32, height: u32, seed: u64) -> RgbaFrame {
+    let palette = [0x18u8, 0x33, 0x5A, 0x99, 0xE6];
+    let mut frame = RgbaFrame::new_filled(width, height, ColorRgba::rgb(0x12, 0x12, 0x15));
+    if width == 0 || height == 0 {
+        return frame;
+    }
+    let mut rng = XorShift64::new(seed);
+    let row_bytes = width as usize * 4;
+    for (y, row) in frame.pixels.chunks_exact_mut(row_bytes).enumerate() {
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let pick = (rng.next_u64() >> 33) as usize;
+            let v = palette[(pick + x / 11 + y / 7) % palette.len()];
+            px.copy_from_slice(&[v, v, v, 0xFF]);
+        }
+    }
+    frame
+}
+
+/// Full detection pipeline without probing the real display server: a synthetic
+/// (never degenerate) desktop keeps the OS-window scaler finite for 0x0 frames.
+fn detect_map(frame: &RgbaFrame) -> SnapMap {
+    let desktop = Rect::new(
+        0.0,
+        0.0,
+        frame.width.max(1) as f32,
+        frame.height.max(1) as f32,
+    );
+    SnapMap::detect(frame, Some(desktop))
+}
+
+fn assert_boxes_sane(frame: &RgbaFrame, boxes: &[DetectedBox], what: &str) {
+    let (max_w, max_h) = (frame.width as f32, frame.height as f32);
+    for found in boxes {
+        let r = found.rect;
+        assert!(
+            r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite(),
+            "{what}: non-finite rect {r:?} in a {}x{} frame",
+            frame.width,
+            frame.height
+        );
+        assert!(
+            r.w > 0.0 && r.h > 0.0,
+            "{what}: empty rect {r:?} in a {}x{} frame",
+            frame.width,
+            frame.height
+        );
+        assert!(
+            r.x >= 0.0 && r.y >= 0.0 && r.right() <= max_w && r.bottom() <= max_h,
+            "{what}: rect {r:?} escapes its {}x{} frame",
+            frame.width,
+            frame.height
+        );
+    }
+}
+
+fn probe_points(frame: &RgbaFrame) -> Vec<Point> {
+    let (w, h) = (frame.width as f32, frame.height as f32);
+    vec![
+        Point::new(0.0, 0.0),
+        Point::new(w * 0.5, h * 0.5),
+        Point::new((w - 1.0).max(0.0), (h - 1.0).max(0.0)),
+        Point::new(w, h),
+        Point::new(w + 40.0, h + 40.0),
+        Point::new(-8.0, -8.0),
+        Point::new(w * 0.25, h * 0.75),
+        Point::new(w * 0.75, h * 0.25),
+    ]
+}
+
+#[test]
+fn detect_and_boxes_at_never_panic_on_extreme_dimensions() {
+    let dims = [
+        // Degenerate and single-pixel frames.
+        (0u32, 0u32),
+        (1, 1),
+        (2, 2),
+        (1, 2048),
+        (2048, 1),
+        (3, 3),
+        (17, 29),
+        // Either side of the 48px edge-grid minimum.
+        (47, 91),
+        (48, 48),
+        // Odd dimensions, and odd sizes around the 2x max-pooling switch.
+        (1279, 719),
+        (1401, 789),
+        (703, 1403),
+    ];
+    for (w, h) in dims {
+        let frame = noisy_frame(w, h, ((w as u64) << 32) | h as u64);
+        let map = detect_map(&frame);
+        assert_boxes_sane(&frame, &map.boxes, "detect");
+        for probe in probe_points(&frame) {
+            let found = map.boxes_at(probe);
+            assert_boxes_sane(&frame, &found, "boxes_at");
+        }
+    }
+}
+
+#[test]
+fn detect_never_panics_on_random_noise_frames() {
+    for seed in 1..=24u64 {
+        let mut rng = XorShift64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let w = 64 + (rng.next_u64() % 300) as u32;
+        let h = 48 + (rng.next_u64() % 220) as u32;
+        let frame = noisy_frame(w, h, seed);
+        let map = detect_map(&frame);
+        assert_boxes_sane(&frame, &map.boxes, "detect");
+        for probe in probe_points(&frame) {
+            assert_boxes_sane(&frame, &map.boxes_at(probe), "boxes_at");
+        }
+    }
+}
+
+/// Guards against catastrophic regressions (e.g. an O(N^2) pass over every
+/// edge/segment pair) without flaking on a slow shared CI runner.
+#[test]
+fn detect_stays_within_budget_on_a_2560x1440_ui_frame() {
+    let mut frame = RgbaFrame::new_filled(2560, 1440, ColorRgba::rgb(0x12, 0x12, 0x15));
+    let panels = [
+        (40u32, 40u32, 1200u32, 700u32),
+        (1280, 40, 1240, 700),
+        (40, 780, 800, 620),
+        (880, 780, 640, 620),
+        (1560, 780, 960, 620),
+    ];
+    for (x, y, w, h) in panels {
+        draw_bordered_rect(
+            &mut frame,
+            x,
+            y,
+            w,
+            h,
+            ColorRgba::rgb(28, 28, 34),
+            ColorRgba::rgb(80, 80, 92),
+        );
+    }
+    for row in 0..3u32 {
+        for col in 0..8u32 {
+            draw_bordered_rect(
+                &mut frame,
+                80 + col * 140,
+                80 + row * 200,
+                120,
+                160,
+                ColorRgba::rgb(38, 38, 46),
+                ColorRgba::rgb(110, 110, 128),
+            );
+        }
+    }
+
+    let start = Instant::now();
+    let map = detect_map(&frame);
+    let elapsed = start.elapsed();
+
+    assert!(
+        map.has_data(),
+        "detection returned nothing for a real UI frame"
+    );
+    assert!(
+        !map.boxes.is_empty(),
+        "no boxes detected on a 2560x1440 UI frame"
+    );
+    assert_boxes_sane(&frame, &map.boxes, "detect");
+
+    let budget = if cfg!(debug_assertions) {
+        Duration::from_millis(2_000)
+    } else {
+        Duration::from_millis(750)
+    };
+    assert!(
+        elapsed < budget,
+        "SnapMap::detect took {elapsed:?} on a 2560x1440 frame (budget {budget:?})"
     );
 }

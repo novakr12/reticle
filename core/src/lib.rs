@@ -317,11 +317,17 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         loop {
             let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            // Pinned screenshots and `config.json` must stay user-only readable on
+            // multi-user hosts, so never let the temp file be created group/world
+            // readable (the process umask would otherwise decide).
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
                 Ok(f) => break (candidate, f),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
                     attempt += 1;
@@ -382,5 +388,27 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             return Err(err);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn atomic_writes_create_user_only_files() {
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("reticle-atomic-mode-{}-{seq}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let path = dir.join("config.json");
+        write_file_atomic(&path, b"{\"ok\":true}").expect("atomic write should succeed");
+        let mode = fs::metadata(&path)
+            .expect("written file should exist")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600, "file mode was {mode:#o}, expected 0o600");
     }
 }
