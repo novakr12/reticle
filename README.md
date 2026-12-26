@@ -80,7 +80,8 @@ Set `after_save` in `~/.config/reticle/config.json`. It runs after every saved s
 | `Delete` / `Backspace` | Delete selected annotation |
 | `Enter` / `Ctrl+C` | Copy PNG to clipboard and exit |
 | `Ctrl+S` | Save PNG to `~/Pictures/Screenshots/` |
-| `Right-click` / `Esc` | Cancel drag, deselect, reset crop / exit |
+| `Right-click` | Cancel drag, deselect, go back to Select, reset crop |
+| `Esc` | Exit (press twice if you have edits you did not copy or save) |
 
 ## Build from source
 

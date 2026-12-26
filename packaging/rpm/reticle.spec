@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.14
+Version:        0.1.15
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -88,6 +88,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.15-1
+- Esc and Cancel ask before they discard edits you did not copy or save
+
 * Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.14-1
 - Packages now list every window library the app needs, so it also starts on a minimal system
 

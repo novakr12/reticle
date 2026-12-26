@@ -182,6 +182,8 @@ impl App {
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
         let anns = self.doc.annotations.clone();
+        self.exporting.clone_from(&anns);
+        self.asked_to_discard.clear();
         let style = self.export_style();
         let exit_after = self.config.copy_exits;
         Task::perform(
@@ -209,6 +211,8 @@ impl App {
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
         let anns = self.doc.annotations.clone();
+        self.exporting.clone_from(&anns);
+        self.asked_to_discard.clear();
         let style = self.export_style();
         let dir = self.config.effective_save_dir();
         let explicit = self.save_path.clone();
@@ -239,6 +243,7 @@ impl App {
         self.busy_export = false;
         match result {
             Ok(msg) => {
+                self.exported = std::mem::take(&mut self.exporting);
                 if exit_after {
                     return iced::exit();
                 }
@@ -248,6 +253,23 @@ impl App {
                 self.set_toast(err, true);
             }
         }
+        Task::none()
+    }
+
+    pub(super) fn on_cancel(&mut self) -> Task<Message> {
+        let _ = self.on_commit_text_input();
+        let confirmed = self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text == DISCARD_QUESTION && Instant::now() < t.expires_at);
+        let annotations = &self.doc.annotations;
+        let confirmed = confirmed && *annotations == self.asked_to_discard;
+        if confirmed || annotations.is_empty() || *annotations == self.exported {
+            return iced::exit();
+        }
+        self.asked_to_discard.clone_from(annotations);
+        self.bars_hidden = false;
+        self.set_toast(DISCARD_QUESTION, true);
         Task::none()
     }
 }

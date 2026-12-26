@@ -24,6 +24,13 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.15" date="2026-12-26">
+      <description>
+        <ul>
+          <li>Esc and Cancel ask before they discard edits you did not copy or save.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.14" date="2026-12-26">
       <description>
         <ul>
