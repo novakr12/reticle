@@ -24,6 +24,14 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.16" date="2026-12-27">
+      <description>
+        <ul>
+          <li>Saved screenshots, pinned images and settings can only be read by your own user account.</li>
+          <li>Finding boxes in a screenshot does less work for each pixel.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.15" date="2026-12-26">
       <description>
         <ul>

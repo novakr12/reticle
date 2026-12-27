@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.15
+Version:        0.1.16
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -88,6 +88,10 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Sun Dec 27 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.16-1
+- Saved screenshots, pinned images and settings can only be read by your own user account
+- Finding boxes in a screenshot does less work for each pixel
+
 * Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.15-1
 - Esc and Cancel ask before they discard edits you did not copy or save
 
