@@ -12,6 +12,7 @@ mod linux {
     use crate::capture::{logical_desktop_bounds, monitor_pixels};
     use crate::config::Quality;
     use crate::{Rect, portal};
+    use futures_core::Stream;
     use std::collections::HashMap;
     use std::fs;
     use std::io::{self, BufRead, BufReader};
@@ -23,8 +24,7 @@ mod linux {
     use std::process::{Child, Command, Stdio};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
-    use zbus::export::futures_core::Stream;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
     const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
     const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -220,8 +220,8 @@ mod linux {
 
     impl Screencast {
         async fn remote(&self) -> io::Result<OwnedFd> {
-            let options: HashMap<&str, Value<'_>> = HashMap::new();
-            let fd: zbus::zvariant::OwnedFd = portal::proxy(&self.conn, SCREENCAST)
+            let options: HashMap<&str, Variant<'_>> = HashMap::new();
+            let fd: zbus::OwnedFd = portal::proxy(&self.conn, SCREENCAST)
                 .await?
                 .call("OpenPipeWireRemote", &(&self.session, options))
                 .await
@@ -250,8 +250,8 @@ mod linux {
 
         let token = portal::token("create");
         let options = HashMap::from([
-            ("handle_token", Value::from(token.as_str())),
-            ("session_handle_token", Value::from(token.as_str())),
+            ("handle_token", Variant::from(token.as_str())),
+            ("session_handle_token", Variant::from(token.as_str())),
         ]);
         let created =
             portal::request(&conn, SCREENCAST, "CreateSession", &token, &(options,)).await?;
@@ -263,13 +263,13 @@ mod linux {
 
         let token = portal::token("select");
         let mut options = HashMap::from([
-            ("handle_token", Value::from(token.as_str())),
-            ("types", Value::from(1u32)),
-            ("cursor_mode", Value::from(2u32)),
-            ("persist_mode", Value::from(2u32)),
+            ("handle_token", Variant::from(token.as_str())),
+            ("types", Variant::from(1u32)),
+            ("cursor_mode", Variant::from(2u32)),
+            ("persist_mode", Variant::from(2u32)),
         ]);
         if let Some(saved) = restore_token {
-            options.insert("restore_token", Value::from(saved));
+            options.insert("restore_token", Variant::from(saved));
         }
         portal::request(
             &conn,
@@ -281,10 +281,10 @@ mod linux {
         .await?;
 
         let token = portal::token("start");
-        let options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
+        let options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
         let mut started =
             portal::request(&conn, SCREENCAST, "Start", &token, &(&session, "", options)).await?;
-        let streams: Vec<(u32, HashMap<String, OwnedValue>)> = started
+        let streams: Vec<(u32, HashMap<String, OwnedVariant>)> = started
             .remove("streams")
             .and_then(|v| v.try_into().ok())
             .unwrap_or_default();
@@ -636,7 +636,7 @@ mod linux {
         body: &str,
         actions: &[&str],
     ) -> zbus::Result<u32> {
-        let hints: HashMap<&str, Value<'_>> = HashMap::new();
+        let hints: HashMap<&str, Variant<'_>> = HashMap::new();
         let icon = "io.github.novakr12.Reticle";
         proxy
             .call(

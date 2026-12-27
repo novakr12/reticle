@@ -1,8 +1,8 @@
+use futures_core::Stream;
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use zbus::export::futures_core::Stream;
-use zbus::zvariant::{DynamicType, OwnedValue};
+use zbus::{DynamicType, OwnedVariant};
 
 const DESTINATION: &str = "org.freedesktop.portal.Desktop";
 const PATH: &str = "/org/freedesktop/portal/desktop";
@@ -23,7 +23,7 @@ pub async fn request<B>(
     method: &str,
     token: &str,
     body: &B,
-) -> io::Result<HashMap<String, OwnedValue>>
+) -> io::Result<HashMap<String, OwnedVariant>>
 where
     B: serde::Serialize + DynamicType,
 {
@@ -34,11 +34,8 @@ where
         .replace('.', "_");
     let response: zbus::Proxy<'_> = zbus::proxy::Builder::new(conn)
         .destination(DESTINATION)
-        .map_err(io::Error::other)?
         .path(format!("{PATH}/request/{sender}/{token}"))
-        .map_err(io::Error::other)?
         .interface("org.freedesktop.portal.Request")
-        .map_err(io::Error::other)?
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await
@@ -55,7 +52,7 @@ where
     let msg = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
         .await
         .ok_or_else(|| io::Error::other("portal response stream ended"))?;
-    let (code, results): (u32, HashMap<String, OwnedValue>) =
+    let (code, results): (u32, HashMap<String, OwnedVariant>) =
         msg.body().deserialize().map_err(io::Error::other)?;
     match code {
         0 => Ok(results),

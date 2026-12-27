@@ -837,8 +837,8 @@ mod linux {
                 .map_err(io::Error::other)?;
             let token = crate::portal::token("screenshot");
             let options = std::collections::HashMap::from([
-                ("interactive", zbus::zvariant::Value::from(false)),
-                ("handle_token", zbus::zvariant::Value::from(token.as_str())),
+                ("interactive", zbus::Variant::from(false)),
+                ("handle_token", zbus::Variant::from(token.as_str())),
             ]);
             let results = crate::portal::request(
                 &conn,
