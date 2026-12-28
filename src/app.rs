@@ -128,6 +128,50 @@ fn slice_frame_into_tiles(frame: &RgbaFrame) -> Vec<Vec<DisplayTile>> {
     rows
 }
 
+pub fn clamp_region(raw: [f32; 4], width: u32, height: u32) -> Option<Rect> {
+    let fw = width as f32;
+    let fh = height as f32;
+    if raw.iter().any(|v| !v.is_finite()) || raw[2] < 4.0 || raw[3] < 4.0 || fw < 4.0 || fh < 4.0 {
+        return None;
+    }
+    let x = raw[0].clamp(0.0, fw - 4.0);
+    let y = raw[1].clamp(0.0, fh - 4.0);
+    let w = raw[2].clamp(4.0, fw - x);
+    let h = raw[3].clamp(4.0, fh - y);
+    Some(Rect::new(x, y, w, h).to_whole_pixels())
+}
+
+fn tool_to_key(tool: ToolKind) -> &'static str {
+    match tool {
+        ToolKind::Select => "select",
+        ToolKind::Arrow => "arrow",
+        ToolKind::Rect => "rect",
+        ToolKind::Highlight => "highlight",
+        ToolKind::Pixelate => "pixelate",
+        ToolKind::Blur => "blur",
+        ToolKind::Callout => "callout",
+        ToolKind::Freehand => "freehand",
+        ToolKind::Text => "text",
+        ToolKind::Censor => "censor",
+    }
+}
+
+fn tool_from_key(key: &str) -> Option<ToolKind> {
+    match key {
+        "select" => Some(ToolKind::Select),
+        "arrow" => Some(ToolKind::Arrow),
+        "rect" => Some(ToolKind::Rect),
+        "highlight" => Some(ToolKind::Highlight),
+        "pixelate" => Some(ToolKind::Pixelate),
+        "blur" => Some(ToolKind::Blur),
+        "callout" => Some(ToolKind::Callout),
+        "freehand" => Some(ToolKind::Freehand),
+        "text" => Some(ToolKind::Text),
+        "censor" => Some(ToolKind::Censor),
+        _ => None,
+    }
+}
+
 pub struct LaunchContext {
     pub frame: Arc<RgbaFrame>,
     pub initial_crop: Option<Rect>,
@@ -135,6 +179,7 @@ pub struct LaunchContext {
     pub is_overlay: bool,
     pub monitor: Option<Monitor>,
     pub record: Option<Format>,
+    pub color_picker: bool,
 }
 
 static LAUNCH_CTX: OnceLock<Mutex<Option<LaunchContext>>> = OnceLock::new();
@@ -194,6 +239,7 @@ pub enum Message {
     Redo,
     ClearAnnotations,
     CopyHexValue(String),
+    RepeatLastRegion,
     SnapMapReady(Arc<SnapMap>),
     HoverBoxChanged(Option<Rect>),
     AnimationFrame(Instant),
@@ -242,6 +288,7 @@ pub struct App {
     config: Config,
     save_path: Option<PathBuf>,
     record: Option<Format>,
+    color_mode: bool,
     busy_export: bool,
     exporting: Vec<Annotation>,
     exported: Vec<Annotation>,
@@ -299,7 +346,11 @@ impl App {
         let display_tiles = slice_frame_into_tiles(&ctx.frame);
 
         let initial_tool = if ctx.initial_crop.is_some() {
-            ToolKind::Arrow
+            config
+                .last_tool
+                .as_deref()
+                .and_then(tool_from_key)
+                .unwrap_or(ToolKind::Arrow)
         } else {
             ToolKind::Select
         };
@@ -334,6 +385,7 @@ impl App {
             config,
             save_path: ctx.save_path,
             record: ctx.record,
+            color_mode: ctx.color_picker,
             busy_export: false,
             exporting: Vec::new(),
             exported: Vec::new(),
@@ -539,7 +591,9 @@ impl App {
             Key::Character(ref c) => match c.to_ascii_lowercase().as_str() {
                 "1" | "v" => self.update(Message::SelectTool(ToolKind::Select)),
                 "2" | "a" => self.update(Message::SelectTool(ToolKind::Arrow)),
-                "3" | "r" => self.update(Message::SelectTool(ToolKind::Rect)),
+                "3" => self.update(Message::SelectTool(ToolKind::Rect)),
+                "r" if modifiers.shift() => self.update(Message::RepeatLastRegion),
+                "r" => self.update(Message::SelectTool(ToolKind::Rect)),
                 "4" | "h" => self.update(Message::SelectTool(ToolKind::Highlight)),
                 "5" | "p" => self.update(Message::SelectTool(ToolKind::Pixelate)),
                 "6" | "b" => self.update(Message::SelectTool(ToolKind::Blur)),
@@ -579,6 +633,8 @@ impl App {
             }
             Message::SelectTool(tool) => {
                 self.active_tool = tool;
+                self.config.last_tool = Some(tool_to_key(tool).to_owned());
+                self.save_prefs();
                 if tool != ToolKind::Select {
                     self.selected_annotation = None;
                 }
@@ -682,9 +738,26 @@ impl App {
                     return Task::none();
                 }
                 match output::copy_text_to_clipboard(&hex) {
-                    Ok(()) => self.set_toast(format!("Copied {hex}"), false),
+                    Ok(()) => {
+                        if self.color_mode {
+                            crate::notify("Color copied", &hex);
+                            return iced::exit();
+                        }
+                        self.set_toast(format!("Copied {hex}"), false);
+                    }
                     Err(err) => self.set_toast(format!("Copy failed: {err}"), true),
                 }
+                Task::none()
+            }
+            Message::RepeatLastRegion => {
+                if let Some(crop) = self
+                    .config
+                    .last_region
+                    .and_then(|r| clamp_region(r, self.base_frame.width, self.base_frame.height))
+                {
+                    return self.on_set_crop(Some(crop));
+                }
+                self.set_toast("No previous region saved", false);
                 Task::none()
             }
             Message::SnapMapReady(map) => {

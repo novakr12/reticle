@@ -359,7 +359,8 @@ impl PinApp {
                 let frame = Arc::clone(&self.frame);
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || ocr_box::read(&frame))
+                        let lang = reticle_core::config::Config::load().sanitized_ocr_lang();
+                        tokio::task::spawn_blocking(move || ocr_box::read(&frame, &lang))
                             .await
                             .map_err(|e| e.to_string())?
                     },

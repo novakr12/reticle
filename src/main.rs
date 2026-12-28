@@ -31,6 +31,8 @@ struct CliOptions {
     record: bool,
     record_region: Option<Rect>,
     gif: bool,
+    color: bool,
+    repeat: bool,
     help: bool,
     version: bool,
 }
@@ -48,6 +50,8 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         record: false,
         record_region: None,
         gif: false,
+        color: false,
+        repeat: false,
         help: false,
         version: false,
     };
@@ -112,6 +116,12 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--gif" => {
                 opts.gif = true;
+            }
+            "--color" => {
+                opts.color = true;
+            }
+            "--repeat" => {
+                opts.repeat = true;
             }
             "--help" | "-h" => {
                 opts.help = true;
@@ -320,7 +330,15 @@ fn main() {
     }
 
     let fullscreen = opts.input_file.is_none();
-    let initial_crop = (opts.full || opts.input_file.is_some()).then(|| frame.full_rect());
+    let initial_crop = if opts.full || opts.input_file.is_some() {
+        Some(frame.full_rect())
+    } else if opts.repeat {
+        Config::load()
+            .last_region
+            .and_then(|r| app::clamp_region(r, frame.width, frame.height))
+    } else {
+        None
+    };
     let (w, h) = (frame.width, frame.height);
     let area = monitor.as_ref().map(|monitor| monitor.area);
 
@@ -331,6 +349,7 @@ fn main() {
         is_overlay: fullscreen,
         monitor,
         record: opts.record.then_some(format),
+        color_picker: opts.color,
     });
 
     #[cfg(target_os = "linux")]

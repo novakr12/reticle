@@ -13,8 +13,8 @@ pub struct OcrBox {
     id: Id,
 }
 
-pub fn read(frame: &RgbaFrame) -> Result<String, String> {
-    let text = ocr::extract_text(frame)?;
+pub fn read(frame: &RgbaFrame, lang: &str) -> Result<String, String> {
+    let text = ocr::recognize_text_with_lang(frame, lang)?;
     if text.trim().is_empty() {
         return Err("No text detected".to_string());
     }

@@ -122,6 +122,11 @@ impl App {
         Task::none()
     }
 
+    fn remember_region(&mut self, crop: Rect) {
+        self.config.last_region = Some([crop.x, crop.y, crop.w, crop.h]);
+        self.save_prefs();
+    }
+
     pub(super) fn on_ocr_region(&mut self) -> Task<Message> {
         if self.busy_ocr || self.ocr_box.is_some() {
             return Task::none();
@@ -130,9 +135,10 @@ impl App {
         let _ = self.on_commit_text_input();
         self.ocr_area = self.effective_crop();
         let picture = self.ocr_picture();
+        let lang = self.config.sanitized_ocr_lang();
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || ocr_box::read(&picture()))
+                tokio::task::spawn_blocking(move || ocr_box::read(&picture(), &lang))
                     .await
                     .map_err(|e| e.to_string())?
             },
@@ -161,6 +167,7 @@ impl App {
         let _ = self.on_commit_text_input();
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
+        self.remember_region(crop);
         let anns = self.doc.annotations.clone();
         let style = self.export_style();
         Task::perform(
@@ -181,6 +188,7 @@ impl App {
         let _ = self.on_commit_text_input();
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
+        self.remember_region(crop);
         let anns = self.doc.annotations.clone();
         self.exporting.clone_from(&anns);
         self.asked_to_discard.clear();
@@ -210,6 +218,7 @@ impl App {
         let _ = self.on_commit_text_input();
         let base = Arc::clone(&self.base_frame);
         let crop = self.effective_crop();
+        self.remember_region(crop);
         let anns = self.doc.annotations.clone();
         self.exporting.clone_from(&anns);
         self.asked_to_discard.clear();

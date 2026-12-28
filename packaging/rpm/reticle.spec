@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.16
+Version:        0.1.17
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -88,6 +88,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Mon Dec 28 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.17-1
+- Add --color picker mode, --repeat / Shift+R last region, remembered tool, and configurable OCR language
+
 * Sun Dec 27 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.16-1
 - Saved screenshots, pinned images and settings can only be read by your own user account
 - Finding boxes in a screenshot does less work for each pixel

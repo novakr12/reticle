@@ -34,6 +34,7 @@ fn send_over(
         base_frame,
         snap_map,
         snap_enabled: true,
+        color_mode: false,
         doc,
         active_tool: tool,
         active_color: ColorRgba::RED,

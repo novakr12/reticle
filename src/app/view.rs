@@ -52,6 +52,7 @@ impl App {
             base_frame: &self.base_frame,
             snap_map: &self.snap_map,
             snap_enabled: self.snap_enabled,
+            color_mode: self.color_mode,
             doc: &self.doc,
             active_tool: self.active_tool,
             active_color: self.active_color,

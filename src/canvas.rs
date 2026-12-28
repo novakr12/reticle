@@ -207,6 +207,7 @@ pub struct ReticleCanvas<'a> {
     pub base_frame: &'a Arc<RgbaFrame>,
     pub snap_map: &'a SnapMap,
     pub snap_enabled: bool,
+    pub color_mode: bool,
     pub doc: &'a Document,
     pub active_tool: ToolKind,
     pub active_color: ColorRgba,

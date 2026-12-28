@@ -88,26 +88,31 @@ fn upscale_2x_bilinear(src: &[u8], w: u32, h: u32) -> Vec<u8> {
     dst
 }
 
-fn ocr_lang() -> String {
+/// Language requested through `TESSERACT_LANG`, which wins over the configured one.
+pub fn env_ocr_lang() -> Option<String> {
     std::env::var("TESSERACT_LANG")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "eng".to_string())
 }
 
 fn clean_text(raw: &str) -> String {
     raw.replace("\r\n", "\n").trim().to_string()
 }
 
-/// Extract text locally using `libtesseract.so` (via `dlopen` on Linux) with CLI fallback.
-pub fn extract_text(frame: &RgbaFrame) -> Result<String, String> {
+/// Extract text from a frame with the default English model.
+pub fn recognize_text(frame: &RgbaFrame) -> Result<String, String> {
+    recognize_text_with_lang(frame, crate::config::DEFAULT_OCR_LANG)
+}
+
+/// Extract text from a frame with a Tesseract language such as `"eng"` or `"deu+eng"`.
+pub fn recognize_text_with_lang(frame: &RgbaFrame, lang: &str) -> Result<String, String> {
     if frame.width < 2 || frame.height < 2 {
         return Ok(String::new());
     }
 
     let (gray, w, h) = preprocess_for_ocr(frame);
-    let lang = ocr_lang();
+    let lang = crate::config::sanitize_ocr_lang(lang);
 
     #[cfg(target_os = "linux")]
     if let Some(res) = try_libtesseract(&gray, w, h, &lang) {
@@ -115,6 +120,12 @@ pub fn extract_text(frame: &RgbaFrame) -> Result<String, String> {
     }
 
     extract_via_cli(&gray, w, h, &lang).map(|s| clean_text(&s))
+}
+
+/// Extract text locally using `libtesseract.so` (via `dlopen` on Linux) with CLI fallback.
+/// `TESSERACT_LANG` overrides the language when it is set.
+pub fn extract_text(frame: &RgbaFrame) -> Result<String, String> {
+    recognize_text_with_lang(frame, "eng")
 }
 
 fn extract_via_cli(gray: &[u8], w: u32, h: u32, lang: &str) -> Result<String, String> {
@@ -348,6 +359,17 @@ mod tests {
             center > 220,
             "expected light center preserved, got {center}"
         );
+    }
+
+    #[test]
+    fn tiny_frames_need_no_recognition_and_no_language() {
+        let tiny = RgbaFrame::new_filled(1, 1, ColorRgba::rgb(255, 255, 255));
+        assert_eq!(recognize_text(&tiny), Ok(String::new()));
+        assert_eq!(
+            recognize_text_with_lang(&tiny, "deu+eng"),
+            Ok(String::new())
+        );
+        assert_eq!(recognize_text_with_lang(&tiny, ""), Ok(String::new()));
     }
 
     #[cfg(target_os = "linux")]

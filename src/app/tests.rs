@@ -10,6 +10,7 @@ fn test_app(config: Config) -> App {
         is_overlay: false,
         monitor: None,
         record: None,
+        color_picker: false,
     };
     App::new(ctx, config).0
 }

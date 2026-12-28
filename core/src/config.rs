@@ -31,6 +31,29 @@ impl Quality {
     }
 }
 
+/// Language used for OCR when the configuration does not name one.
+pub const DEFAULT_OCR_LANG: &str = "eng";
+
+/// Keep an OCR language tag to characters Tesseract accepts, so a stray shell
+/// or path character in `config.json` can never reach `tesseract -l`.
+pub fn sanitize_ocr_lang(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+        .collect();
+    if cleaned.is_empty() {
+        DEFAULT_OCR_LANG.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// A crop remembered in `config.json` as `[x, y, width, height]`.
+pub type Region = [f32; 4];
+
+// Every field added after 0.1.0 relies on the struct-level `#[serde(default)]`,
+// which fills missing keys from `Config::default()` so older files keep loading.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -45,6 +68,9 @@ pub struct Config {
     pub after_save: Vec<String>,
     pub record_quality: Quality,
     pub record_fps: u32,
+    pub ocr_lang: String,
+    pub last_tool: Option<String>,
+    pub last_region: Option<Region>,
     #[serde(skip)]
     pub damaged_file: Option<PathBuf>,
 }
@@ -63,6 +89,9 @@ impl Default for Config {
             after_save: Vec::new(),
             record_quality: Quality::Medium,
             record_fps: 60,
+            ocr_lang: DEFAULT_OCR_LANG.to_string(),
+            last_tool: None,
+            last_region: None,
             damaged_file: None,
         }
     }
@@ -136,6 +165,11 @@ impl Config {
             .clone()
             .unwrap_or_else(default_screenshots_dir)
     }
+
+    /// The configured OCR language, safe to hand to `tesseract -l`.
+    pub fn sanitized_ocr_lang(&self) -> String {
+        sanitize_ocr_lang(&self.ocr_lang)
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +203,9 @@ mod tests {
             ],
             record_quality: Quality::High,
             record_fps: 30,
+            ocr_lang: "deu+eng".to_string(),
+            last_tool: Some("censor".to_string()),
+            last_region: Some([10.0, 20.0, 300.0, 200.0]),
             damaged_file: None,
         };
         cfg.save_to(&path).expect("save config");
@@ -208,5 +245,60 @@ mod tests {
         let quality: Config =
             serde_json::from_str(r#"{"record_quality":"low"}"#).expect("parse quality");
         assert_eq!(quality.record_quality, Quality::Low);
+    }
+
+    #[test]
+    fn old_settings_get_the_new_defaults() {
+        // A 0.1.16 file knows nothing about OCR language, the last tool or the last crop.
+        let old = r##"{
+            "default_color_hex": "#3B82F6",
+            "default_stroke": 6.0,
+            "after_save": ["dropline", "send", "{file}"]
+        }"##;
+        let cfg: Config = serde_json::from_str(old).expect("parse old settings");
+        assert_eq!(cfg.default_color_hex, "#3B82F6");
+        assert_eq!(cfg.after_save.len(), 3);
+        assert_eq!(cfg.ocr_lang, "eng");
+        assert_eq!(cfg.sanitized_ocr_lang(), "eng");
+        assert_eq!(cfg.last_tool, None);
+        assert_eq!(cfg.last_region, None);
+
+        let saved: Config = serde_json::from_str(
+            r#"{"ocr_lang":"deu","last_tool":"arrow","last_region":[10,20,300,200]}"#,
+        )
+        .expect("parse new settings");
+        assert_eq!(saved.sanitized_ocr_lang(), "deu");
+        assert_eq!(saved.last_tool.as_deref(), Some("arrow"));
+        assert_eq!(saved.last_region, Some([10.0, 20.0, 300.0, 200.0]));
+    }
+
+    #[test]
+    fn ocr_lang_cannot_carry_shell_or_path_characters() {
+        let cfg = |lang: &str| Config {
+            ocr_lang: lang.to_string(),
+            ..Config::default()
+        };
+        for (raw, expected) in [
+            ("eng", "eng"),
+            ("deu+eng", "deu+eng"),
+            ("chi_sim", "chi_sim"),
+            ("  osd  ", "osd"),
+            ("../eng", "eng"),
+            ("eng; rm -rf /", "engrm-rf"),
+            ("$(id)", "id"),
+            ("", "eng"),
+            ("   ", "eng"),
+            (".", "eng"),
+            ("/", "eng"),
+        ] {
+            let sanitized = cfg(raw).sanitized_ocr_lang();
+            assert_eq!(sanitized, expected, "sanitizing {raw:?}");
+            assert!(
+                sanitized
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-')),
+                "{raw:?} kept a disallowed character"
+            );
+        }
     }
 }

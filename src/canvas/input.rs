@@ -302,6 +302,15 @@ impl ReticleCanvas<'_> {
         if self.pending_text_pos.is_some() {
             return None;
         }
+        if self.color_mode {
+            let px = (img_pt.x.floor() as u32).min(self.base_frame.width.saturating_sub(1));
+            let py = (img_pt.y.floor() as u32).min(self.base_frame.height.saturating_sub(1));
+            if let Some(rgba) = self.base_frame.pixel_at(px, py) {
+                let hex = ColorRgba::rgb(rgba[0], rgba[1], rgba[2]).to_hex();
+                return Some(canvas::Action::publish(Message::CopyHexValue(hex)).and_capture());
+            }
+            return None;
+        }
         let Some(crop) = self.doc.crop else {
             self.refresh_hover_cache(state, img_pt);
             let snap_candidate = self
