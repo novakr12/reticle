@@ -273,6 +273,62 @@ mod tests {
     }
 
     #[test]
+    fn sanitized_ocr_lang_accepts_valid_codes_and_falls_back_to_eng() {
+        let cfg = |lang: &str| Config {
+            ocr_lang: lang.to_string(),
+            ..Config::default()
+        };
+
+        for valid in ["eng", "eng+deu", "chi_sim"] {
+            assert_eq!(cfg(valid).sanitized_ocr_lang(), valid, "keeping {valid:?}");
+        }
+
+        // Nothing Tesseract could use survives here, so the default takes over.
+        for unusable in ["", "   ", "\t\n", ";", "../", "$()", "  .  "] {
+            let sanitized = cfg(unusable).sanitized_ocr_lang();
+            assert_eq!(sanitized, "eng", "falling back for {unusable:?}");
+        }
+
+        // Shell and path characters are dropped instead of reaching `tesseract -l`.
+        for (raw, expected) in [("; rm -rf", "rm-rf"), ("../etc", "etc")] {
+            let sanitized = cfg(raw).sanitized_ocr_lang();
+            assert_eq!(sanitized, expected, "sanitizing {raw:?}");
+            assert!(
+                sanitized
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-')),
+                "{raw:?} kept a disallowed character"
+            );
+        }
+    }
+
+    #[test]
+    fn last_tool_and_last_region_survive_a_json_round_trip() {
+        let cfg = Config {
+            last_tool: Some("censor".to_string()),
+            last_region: Some([12.5, 34.0, 640.0, 480.0]),
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&cfg).expect("serialize config");
+        let loaded: Config = serde_json::from_str(&json).expect("parse config");
+        assert_eq!(loaded.last_tool.as_deref(), Some("censor"));
+        assert_eq!(loaded.last_region, Some([12.5, 34.0, 640.0, 480.0]));
+        assert_eq!(loaded, cfg);
+
+        // A file from before 0.1.17 has neither key, so nothing is remembered.
+        let old_json = r#"{"default_stroke":6.0}"#;
+        let older: Config = serde_json::from_str(old_json).expect("parse older config");
+        assert_eq!(older.last_tool, None);
+        assert_eq!(older.last_region, None);
+
+        // A default config writes no remembered tool or crop and reloads the same way.
+        let default_json = serde_json::to_string(&Config::default()).expect("serialize default");
+        let cleared: Config = serde_json::from_str(&default_json).expect("parse default");
+        assert_eq!(cleared.last_tool, None);
+        assert_eq!(cleared.last_region, None);
+    }
+
+    #[test]
     fn ocr_lang_cannot_carry_shell_or_path_characters() {
         let cfg = |lang: &str| Config {
             ocr_lang: lang.to_string(),

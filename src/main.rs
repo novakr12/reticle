@@ -416,4 +416,20 @@ mod tests {
         assert!(parse_args(&["--delay".into(), "abc".into()]).is_err());
         assert!(parse_args(&["--pin".into()]).is_err());
     }
+
+    #[test]
+    fn parses_color_and_repeat_flags() {
+        let def = parse_args(&[]).expect("default");
+        assert!(!def.color && !def.repeat);
+
+        let color = parse_args(&["--color".into()]).expect("color");
+        assert!(color.color && !color.repeat);
+
+        let repeat = parse_args(&["--repeat".into()]).expect("repeat");
+        assert!(repeat.repeat && !repeat.color);
+
+        let both = parse_args(&["--color".into(), "--repeat".into()]).expect("color and repeat");
+        assert!(both.color && both.repeat);
+        assert!(!both.full && both.save_path.is_none() && both.input_file.is_none());
+    }
 }
