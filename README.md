@@ -11,9 +11,9 @@ Fast, lightweight, local-first screenshot, annotation, OCR, and pinned preview t
 ## Features
 
 - **Smart snapping**: hover and click to snap to app windows and inner UI boxes (settings panels, cards, dialogs, split panes); scroll to cycle nested layers, hold `Alt` to bypass, or press `S` to toggle snapping.
-- **Region & pixel precision**: instant RAM capture before opening the overlay, dual-contrast corner brackets, 8 resize handles, rule-of-thirds guides, 1px arrow-key nudge, and pixel magnifier loupe with `#RRGGBB` readout.
-- **Vector annotations**: non-destructive Arrow, Rectangle, Highlight, Pixelate and Blur (both get stronger with a larger area; use Censor for secrets), Censor (solid black bars that can't be reversed), Numbered Callout, Freehand Pen, and Text tools with undo/redo, drag-to-move, `Shift`-constrain, and optional rounded frame/shadow styling.
-- **Offline OCR**: read text locally via `libtesseract` or `tesseract` CLI (with dark-mode auto-inversion and upscaling), then fix any mistakes in a box next to the selection and copy all of it or just a part.
+- **Region & pixel precision**: instant RAM capture before opening the overlay, dual-contrast corner brackets, 8 resize handles, rule-of-thirds guides, 1px arrow-key nudge, repeat last region (`--repeat` / `Shift+R`), standalone color picker mode (`--color`), and pixel magnifier loupe with `#RRGGBB` readout.
+- **Vector annotations**: non-destructive Arrow, Rectangle, Highlight, Pixelate and Blur (both get stronger with a larger area; use Censor for secrets), Censor (solid black bars that can't be reversed), Numbered Callout, Freehand Pen, and Text tools with undo/redo, remembered last tool, drag-to-move, `Shift`-constrain, and optional rounded frame/shadow styling.
+- **Offline OCR**: read text locally via `libtesseract` or `tesseract` CLI (with dark-mode auto-inversion, upscaling, and configurable OCR language), then fix any mistakes in a box next to the selection and copy all of it or just a part.
 - **Pinned floating previews**: pop any crop out as a borderless, always-on-top preview window with drag, zoom, opacity controls, copy, save, and OCR.
 - **Screen recording (Linux)**: record a region or a whole monitor as MP4 or GIF through the desktop portal and PipeWire, with a small Stop bar outside the recorded area. No sound.
 - **Command after saving**: run your own command on every saved screenshot and recording, for example to upload it or send it to your phone.
