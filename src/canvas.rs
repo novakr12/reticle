@@ -2,8 +2,8 @@ use crate::app::Message;
 use crate::bars;
 use crate::theme;
 use draw::{
-    draw_canvas_annotation, draw_crop_chrome, draw_loupe, draw_privacy_preview, draw_shapes,
-    fill_dim_around,
+    crop_pill_label, draw_canvas_annotation, draw_crop_chrome, draw_loupe, draw_privacy_preview,
+    draw_shapes, fill_dim_around, pill_hover_hit, place_crop_pill,
 };
 use iced::font::Font;
 use iced::mouse;
@@ -201,6 +201,7 @@ pub struct CanvasState {
     cached_snap_ready: bool,
     cached_hover_boxes: Vec<DetectedBox>,
     last_reported_hover_box: Option<Rect>,
+    pub(super) pill_hovered: bool,
 }
 
 pub struct ReticleCanvas<'a> {
@@ -221,6 +222,18 @@ pub struct ReticleCanvas<'a> {
 }
 
 impl ReticleCanvas<'_> {
+    fn bar_obstacles(&self, bounds: Size) -> Vec<Rectangle> {
+        if self.bars_hidden {
+            Vec::new()
+        } else if let Some(crop) = self.doc.crop {
+            bars::place(bounds, on_screen(bounds, self.base_frame, crop))
+                .rects(bounds)
+                .to_vec()
+        } else {
+            vec![bars::single_bottom_rect(bounds)]
+        }
+    }
+
     fn dragged_shape(&self, start: Point, current: Point) -> Option<AnnotationKind> {
         let area = Rect::from_points(start, current)
             .clamp_to(self.base_frame.width, self.base_frame.height);
@@ -364,6 +377,13 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
         if let Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = event {
             return self.on_left_release(state);
         }
+        if let Event::Mouse(mouse::Event::CursorLeft) = event {
+            if state.pill_hovered {
+                state.pill_hovered = false;
+                return Some(canvas::Action::request_redraw());
+            }
+            return None;
+        }
 
         let tf =
             ViewportTransform::fit(bounds.size(), self.base_frame.width, self.base_frame.height);
@@ -385,6 +405,21 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                 if !self.bars_hidden && self.drag_needs_room(state.drag.as_ref(), bounds.size()) {
                     return Some(canvas::Action::publish(Message::HideBars).and_capture());
                 }
+                if action.is_none()
+                    && state.drag.is_none()
+                    && let Some(crop) = self.doc.crop
+                {
+                    let sr = tf.to_screen_rect(crop.to_whole_pixels());
+                    let (_, pill_size) = crop_pill_label(crop.to_whole_pixels(), self.beautify);
+                    let obstacles = self.bar_obstacles(bounds.size());
+                    let (pill_rect, is_inside) =
+                        place_crop_pill(bounds.size(), sr, pill_size, &obstacles);
+                    let hovered = is_inside && pill_hover_hit(pill_rect, cursor_pos);
+                    if hovered != state.pill_hovered {
+                        state.pill_hovered = hovered;
+                        return Some(canvas::Action::request_redraw());
+                    }
+                }
                 action
             }
             mouse::Event::ButtonPressed(mouse::Button::Right) => self.on_right_press(state),
@@ -401,7 +436,7 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         // Pure vector + text overlay: screenshot image sits in a separate layer underneath
         // because Iced renders `layer.images` on top of `layer.primitives` within one layer.
@@ -462,17 +497,7 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                         | DragState::MovingCrop { .. }
                 )
             );
-            let (top_clearance, bottom_clearance) = if self.bars_hidden {
-                (bars::MARGIN, bars::MARGIN)
-            } else if let Some(crop) = self.doc.crop {
-                bars::place(
-                    bounds.size(),
-                    on_screen(bounds.size(), self.base_frame, crop),
-                )
-                .edge_heights()
-            } else {
-                (bars::MARGIN, bars::edge_height(1))
-            };
+            let obstacles = self.bar_obstacles(bounds.size());
             draw_crop_chrome(
                 &mut frame,
                 bounds.size(),
@@ -482,7 +507,8 @@ impl canvas::Program<Message> for ReticleCanvas<'_> {
                 is_dragging_crop,
                 self.beautify,
                 self.frame_radius,
-                (top_clearance, bottom_clearance),
+                &obstacles,
+                cursor.position_in(bounds),
             );
 
             // Magnetic snap guide hairlines when an edge is snapped during drag/resize.

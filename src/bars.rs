@@ -25,17 +25,51 @@ impl Bars {
         self.tools.covers || self.actions.covers
     }
 
-    pub fn edge_heights(self) -> (f32, f32) {
-        let tops = usize::from(self.tools.top) + usize::from(self.actions.top);
-        (edge_height(tops), edge_height(2 - tops))
+    /// Screen rects of the two floating bars, in `[tools, actions]` order.
+    pub fn rects(self, size: Size) -> [Rectangle; 2] {
+        let tools = spot_rect(size, self.tools);
+        let mut actions = spot_rect(size, self.actions);
+        if self.tools.top == self.actions.top {
+            // Both bars share an edge: the second one stacks inward from the first.
+            actions.y = if self.tools.top {
+                tools.y + HEIGHT + GAP
+            } else {
+                tools.y - HEIGHT - GAP
+            };
+        }
+        [tools, actions]
     }
 }
 
-pub fn edge_height(rows: usize) -> f32 {
-    if rows == 0 {
+/// Screen rect of the lone action bar shown before a region is selected.
+pub fn single_bottom_rect(size: Size) -> Rectangle {
+    spot_rect(
+        size,
+        Spot {
+            top: false,
+            side: Horizontal::Center,
+            covers: false,
+        },
+    )
+}
+
+fn spot_rect(size: Size, spot: Spot) -> Rectangle {
+    let width = WIDTH.min((size.width - 2.0 * MARGIN).max(0.0));
+    let x = match spot.side {
+        Horizontal::Left => MARGIN,
+        Horizontal::Right => size.width - width - MARGIN,
+        _ => (size.width - width) / 2.0,
+    };
+    let y = if spot.top {
         MARGIN
     } else {
-        MARGIN + rows as f32 * (HEIGHT + GAP) + CLEARANCE
+        size.height - MARGIN - HEIGHT
+    };
+    Rectangle {
+        x,
+        y,
+        width,
+        height: HEIGHT,
     }
 }
 
@@ -140,17 +174,81 @@ mod tests {
 
         let middle = placed(400.0, 200.0, 900.0, 600.0);
         assert_eq!((middle.tools, middle.actions), (top, bottom));
-        assert_eq!(middle.edge_heights(), (72.0, 72.0));
 
         let low = placed(400.0, 700.0, 900.0, 380.0);
         assert_eq!((low.tools, low.actions), (top, top));
-        assert_eq!(low.edge_heights(), (118.0, MARGIN));
 
         let high = placed(400.0, 0.0, 900.0, 380.0);
         assert_eq!((high.tools, high.actions), (bottom, bottom));
 
         let corner = placed(0.0, 900.0, 300.0, 180.0);
         assert_eq!((corner.tools, corner.actions), (top, bottom));
+    }
+
+    #[test]
+    fn bar_rects_sit_on_their_chosen_edge_and_side() {
+        let middle = placed(400.0, 200.0, 900.0, 600.0);
+        let [tools, actions] = middle.rects(SCREEN);
+        assert_eq!(tools, rect(460.0, MARGIN, WIDTH, HEIGHT));
+        assert_eq!(
+            actions,
+            rect(460.0, SCREEN.height - MARGIN - HEIGHT, WIDTH, HEIGHT)
+        );
+
+        // A tall crop on the left pushes both bars to the right edge.
+        let left_window = placed(0.0, 0.0, 850.0, 1080.0);
+        let [tools, actions] = left_window.rects(SCREEN);
+        assert_eq!(tools, rect(906.0, MARGIN, WIDTH, HEIGHT));
+        assert_eq!(
+            actions,
+            rect(906.0, SCREEN.height - MARGIN - HEIGHT, WIDTH, HEIGHT)
+        );
+
+        // ...and a tall crop on the right pushes them to the left edge.
+        let right_window = placed(1070.0, 0.0, 850.0, 1080.0);
+        assert_eq!(
+            right_window.rects(SCREEN)[0],
+            rect(MARGIN, MARGIN, WIDTH, HEIGHT)
+        );
+    }
+
+    #[test]
+    fn bars_sharing_an_edge_stack_inward() {
+        let low = placed(400.0, 700.0, 900.0, 380.0);
+        assert!(low.tools.top && low.actions.top);
+        let [tools, actions] = low.rects(SCREEN);
+        assert_eq!(tools.y, MARGIN);
+        assert_eq!(actions.y, MARGIN + HEIGHT + GAP);
+
+        let high = placed(400.0, 0.0, 900.0, 380.0);
+        assert!(!high.tools.top && !high.actions.top);
+        let [tools, actions] = high.rects(SCREEN);
+        assert_eq!(tools.y, SCREEN.height - MARGIN - HEIGHT);
+        assert_eq!(actions.y, SCREEN.height - MARGIN - 2.0 * HEIGHT - GAP);
+    }
+
+    #[test]
+    fn a_lone_bottom_bar_sits_centered_at_the_bottom() {
+        assert_eq!(
+            single_bottom_rect(SCREEN),
+            rect(460.0, SCREEN.height - MARGIN - HEIGHT, WIDTH, HEIGHT)
+        );
+    }
+
+    #[test]
+    fn bars_shrink_to_fit_a_narrow_viewport() {
+        let narrow = Size::new(600.0, 400.0);
+        let width = 600.0 - 2.0 * MARGIN;
+        assert_eq!(
+            single_bottom_rect(narrow),
+            rect(MARGIN, 400.0 - MARGIN - HEIGHT, width, HEIGHT)
+        );
+        let cover = place(narrow, rect(0.0, 0.0, 850.0, 1080.0));
+        for bar in cover.rects(narrow) {
+            assert_eq!(bar.width, width);
+            assert!(bar.x >= MARGIN);
+            assert!(bar.x + bar.width <= narrow.width - MARGIN);
+        }
     }
 
     #[test]

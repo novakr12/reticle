@@ -43,6 +43,75 @@ pub(super) fn fill_dim_around(frame: &mut Frame, full_img: Rectangle, sr: Rectan
     }
 }
 
+const PILL_GAP: f32 = 8.0;
+const EDGE_PAD: f32 = 8.0;
+const OBSTACLE_PAD: f32 = 6.0;
+
+/// Text and size of the resolution badge drawn next to the selected region.
+pub(super) fn crop_pill_label(crop: Rect, beautify: bool) -> (String, Size) {
+    let label = if beautify {
+        format!("{} × {} · Frame", crop.w as u32, crop.h as u32)
+    } else {
+        format!("{} × {}", crop.w as u32, crop.h as u32)
+    };
+    let width = (label.chars().count() as f32 * 6.8 + 16.0).max(62.0);
+    (label, Size::new(width, 22.0))
+}
+
+/// Places the resolution badge next to the selection, preferring the outside edges
+/// (above, below, left, right) and falling back to the selection's inner top-left.
+pub(super) fn place_crop_pill(
+    bounds: Size,
+    sr: Rectangle,
+    pill_size: Size,
+    obstacles: &[Rectangle],
+) -> (Rectangle, bool) {
+    let max_x = (bounds.width - pill_size.width - EDGE_PAD).max(EDGE_PAD);
+    let max_y = (bounds.height - pill_size.height - EDGE_PAD).max(EDGE_PAD);
+    let candidates = [
+        (
+            sr.x.clamp(EDGE_PAD, max_x),
+            sr.y - pill_size.height - PILL_GAP,
+        ),
+        (sr.x.clamp(EDGE_PAD, max_x), sr.y + sr.height + PILL_GAP),
+        (
+            sr.x - pill_size.width - PILL_GAP,
+            sr.y.clamp(EDGE_PAD, max_y),
+        ),
+        (sr.x + sr.width + PILL_GAP, sr.y.clamp(EDGE_PAD, max_y)),
+    ];
+    for (x, y) in candidates {
+        if x < EDGE_PAD || y < EDGE_PAD {
+            continue;
+        }
+        if x + pill_size.width > bounds.width - EDGE_PAD
+            || y + pill_size.height > bounds.height - EDGE_PAD
+        {
+            continue;
+        }
+        let rect = Rectangle::new(IcedPoint::new(x, y), pill_size);
+        let blocked = obstacles
+            .iter()
+            .any(|o| o.expand(OBSTACLE_PAD).intersects(&rect));
+        if !blocked {
+            return (rect, false);
+        }
+    }
+    let inside = Rectangle::new(
+        IcedPoint::new(
+            (sr.x + PILL_GAP).clamp(EDGE_PAD, max_x),
+            (sr.y + PILL_GAP).clamp(EDGE_PAD, max_y),
+        ),
+        pill_size,
+    );
+    (inside, true)
+}
+
+/// True when the cursor is close enough to the inner badge to warrant hiding it.
+pub(super) fn pill_hover_hit(pill: Rectangle, cursor: IcedPoint) -> bool {
+    pill.expand(16.0).contains(cursor)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_crop_chrome(
     frame: &mut Frame,
@@ -53,7 +122,8 @@ pub(super) fn draw_crop_chrome(
     is_dragging_crop: bool,
     beautify: bool,
     frame_radius: f32,
-    (top_clearance, bottom_clearance): (f32, f32),
+    obstacles: &[Rectangle],
+    cursor_pos: Option<IcedPoint>,
 ) {
     let sr = tf.to_screen_rect(crop);
 
@@ -174,41 +244,27 @@ pub(super) fn draw_crop_chrome(
         }
     }
 
-    let label = if beautify {
-        format!("{} × {} · Frame", crop.w as u32, crop.h as u32)
-    } else {
-        format!("{} × {}", crop.w as u32, crop.h as u32)
-    };
-    let pill_w = (label.chars().count() as f32 * 6.8 + 16.0).max(62.0);
-    let pill_h = 22.0;
-    let bottom_limit = bounds.height - bottom_clearance;
-    let pill_y = if sr.y - pill_h - 8.0 >= top_clearance {
-        sr.y - pill_h - 8.0
-    } else if sr.y + sr.height + 8.0 + pill_h <= bottom_limit {
-        sr.y + sr.height + 8.0
-    } else {
-        (sr.y + 8.0).max(top_clearance)
-    };
-    let max_x = (bounds.width - pill_w - 8.0).max(8.0);
-    let pill_x = sr.x.clamp(8.0, max_x);
-    let pill = Path::rounded_rectangle(
-        IcedPoint::new(pill_x, pill_y),
-        Size::new(pill_w, pill_h),
-        6.0.into(),
-    );
-    frame.fill(&pill, Color::from_rgba8(0x12, 0x12, 0x15, 0.94));
-    frame.stroke(
-        &pill,
-        Stroke::default().with_color(theme::BORDER).with_width(1.0),
-    );
-    frame.fill_text(Text {
-        content: label,
-        position: IcedPoint::new(pill_x + 8.0, pill_y + 5.0),
-        color: theme::TEXT,
-        size: 11.0.into(),
-        font: Font::MONOSPACE,
-        ..Text::default()
-    });
+    let (label, pill_size) = crop_pill_label(crop, beautify);
+    let (pill_rect, is_inside) = place_crop_pill(bounds, sr, pill_size, obstacles);
+    // A badge that has to sit inside the selection hides while the cursor is on it so
+    // the picture underneath stays fully visible.
+    let hovered = is_inside && cursor_pos.is_some_and(|p| pill_hover_hit(pill_rect, p));
+    if !hovered {
+        let pill = Path::rounded_rectangle(pill_rect.position(), pill_rect.size(), 6.0.into());
+        frame.fill(&pill, Color::from_rgba8(0x12, 0x12, 0x15, 0.94));
+        frame.stroke(
+            &pill,
+            Stroke::default().with_color(theme::BORDER).with_width(1.0),
+        );
+        frame.fill_text(Text {
+            content: label,
+            position: IcedPoint::new(pill_rect.x + 8.0, pill_rect.y + 5.0),
+            color: theme::TEXT,
+            size: 11.0.into(),
+            font: Font::MONOSPACE,
+            ..Text::default()
+        });
+    }
 }
 
 pub(super) fn draw_canvas_annotation(
@@ -515,4 +571,89 @@ pub(super) fn draw_loupe(
         font: Font::MONOSPACE,
         ..Text::default()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOUNDS: Size = Size::new(1920.0, 1080.0);
+    const PILL: Size = Size::new(100.0, 22.0);
+
+    fn screen(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+        Rectangle {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// A centered top toolbar, as `bars::place` reports it near the screen edge.
+    fn top_toolbar() -> Rectangle {
+        screen(460.0, 14.0, 1000.0, 38.0)
+    }
+
+    #[test]
+    fn the_pill_sits_above_a_top_left_selection() {
+        let sr = screen(42.0, 60.0, 300.0, 200.0);
+        let (pill, is_inside) = place_crop_pill(BOUNDS, sr, PILL, &[top_toolbar()]);
+        assert_eq!(pill, screen(42.0, 60.0 - 22.0 - 8.0, 100.0, 22.0));
+        assert!(!is_inside);
+    }
+
+    #[test]
+    fn a_selection_blocked_on_every_side_gets_the_pill_inside() {
+        let sr = screen(200.0, 60.0, 400.0, 200.0);
+        // Obstacles hugging one edge of the selection each.
+        let above = screen(200.0, 20.0, 400.0, 26.0);
+        let below = screen(200.0, 270.0, 400.0, 40.0);
+        let left = screen(80.0, 40.0, 60.0, 60.0);
+        let right = screen(600.0, 40.0, 60.0, 60.0);
+
+        // With only the top edge blocked the pill drops below the selection.
+        let (pill, is_inside) = place_crop_pill(BOUNDS, sr, PILL, &[above]);
+        assert_eq!(pill, screen(200.0, 60.0 + 200.0 + 8.0, 100.0, 22.0));
+        assert!(!is_inside);
+
+        // Blocking the bottom too moves it beside the selection, on the left first.
+        let (pill, is_inside) = place_crop_pill(BOUNDS, sr, PILL, &[above, below]);
+        assert_eq!(pill, screen(200.0 - 100.0 - 8.0, 60.0, 100.0, 22.0));
+        assert!(!is_inside);
+
+        // ...then to the right side, which is still outside the selection.
+        let (pill, is_inside) = place_crop_pill(BOUNDS, sr, PILL, &[above, below, left]);
+        assert_eq!(pill, screen(600.0 + 8.0, 60.0, 100.0, 22.0));
+        assert!(!is_inside);
+
+        // With no room left anywhere the pill moves inside, at the selection's corner.
+        let (pill, is_inside) = place_crop_pill(BOUNDS, sr, PILL, &[above, below, left, right]);
+        assert_eq!(pill, screen(200.0 + 8.0, 60.0 + 8.0, 100.0, 22.0));
+        assert!(is_inside);
+    }
+
+    #[test]
+    fn a_full_screen_selection_keeps_the_pill_inside_and_hoverable() {
+        let sr = screen(0.0, 0.0, BOUNDS.width, BOUNDS.height);
+        let obstacles = [
+            screen(460.0, 14.0, 1000.0, 38.0),
+            screen(460.0, 1028.0, 1000.0, 38.0),
+        ];
+        let (pill, is_inside) = place_crop_pill(BOUNDS, sr, PILL, &obstacles);
+        assert_eq!(pill.position(), IcedPoint::new(8.0, 8.0));
+        assert_eq!(pill.size(), PILL);
+        assert!(is_inside);
+
+        assert!(pill_hover_hit(pill, pill.center()));
+        assert!(pill_hover_hit(pill, IcedPoint::new(8.0 - 16.0, 8.0 - 16.0)));
+        assert!(pill_hover_hit(
+            pill,
+            IcedPoint::new(108.0 + 15.0, 30.0 + 15.0)
+        ));
+        assert!(!pill_hover_hit(pill, IcedPoint::new(200.0, 200.0)));
+        assert!(!pill_hover_hit(
+            pill,
+            IcedPoint::new(108.0 + 17.0, 30.0 + 17.0)
+        ));
+    }
 }

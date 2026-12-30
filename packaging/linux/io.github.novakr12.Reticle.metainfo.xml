@@ -24,6 +24,13 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.18" date="2026-12-30">
+      <description>
+        <ul>
+          <li>Keep the resolution badge outside the selected region when confirming, and hide it on hover when it has to sit inside (such as full-screen captures).</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.17" date="2026-12-28">
       <description>
         <ul>
