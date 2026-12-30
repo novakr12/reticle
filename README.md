@@ -21,12 +21,22 @@ Fast, lightweight, local-first screenshot, annotation, OCR, and pinned preview t
 
 ## Install
 
-Download from [Releases](https://github.com/novakr12/reticle/releases):
-
-- **Debian / Ubuntu**: `sudo apt install ./reticle_<version>_amd64.deb`
-- **Linux tarball**: extract `reticle-<version>-x86_64-linux.tar.gz` and install `usr/`
-- **Fedora (COPR) & Arch (AUR)**: see [`packaging/README.md`](packaging/README.md)
-- **Windows**: run `reticle-<version>-x86_64-setup.exe` or extract `reticle-<version>-x86_64-portable.zip`
+- **Debian / Ubuntu / Mint / Pop!_OS (APT)**:
+  ```bash
+  curl -fsSL https://novakr12.github.io/packages/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/novakr12.gpg
+  echo "deb [signed-by=/usr/share/keyrings/novakr12.gpg] https://novakr12.github.io/packages/apt stable main" | sudo tee /etc/apt/sources.list.d/novakr12.list
+  sudo apt update && sudo apt install reticle
+  ```
+- **Arch / CachyOS / EndeavourOS / Manjaro (pacman)**:
+  ```bash
+  curl -fsSL https://novakr12.github.io/packages/pubkey.gpg | sudo pacman-key --add -
+  sudo pacman-key --lsign-key "$(curl -fsSL https://novakr12.github.io/packages/pubkey.gpg | gpg --show-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+  printf '\n[novakr12]\nServer = https://novakr12.github.io/packages/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+  sudo pacman -Syu reticle
+  ```
+- **NixOS / Nix (Flake)**: `nix run github:novakr12/reticle` (or add `github:novakr12/reticle` as a flake input)
+- **Fedora (COPR)**: `sudo dnf copr enable novakr12/reticle && sudo dnf install reticle` (see [`packaging/README.md`](packaging/README.md))
+- **Direct downloads**: `.deb`, Linux `.tar.gz`, and Windows installer/portable `.zip` on [Releases](https://github.com/novakr12/reticle/releases)
 - **Cargo**: `cargo install --path . --force`
 
 ## Quick Setup
