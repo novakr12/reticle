@@ -20,6 +20,7 @@ pub(super) fn spawn_pinned_preview(
     let exe = std::env::current_exe().map_err(|e| format!("Cannot find reticle binary: {e}"))?;
     let path_str = path.to_string_lossy();
 
+    // Under Umbriel, ask the compositor to float the pin window instead of tiling it.
     #[cfg(target_os = "linux")]
     if std::env::var_os("UMBRIEL_SOCKET").is_some() {
         let exe_str = exe.to_string_lossy();
@@ -72,6 +73,7 @@ pub(super) fn spawn_recorder(
         command.arg("--gif");
     }
     command
+        // Keep the small recording HUD on CPU rendering so it doesn't allocate a GPU context while recording.
         .env("ICED_BACKEND", "tiny-skia")
         .stdin(Stdio::null())
         .spawn()

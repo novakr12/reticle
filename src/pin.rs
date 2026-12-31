@@ -17,6 +17,7 @@ use reticle_core::output;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+// Stashes the decoded frame for iced's zero-arg boot closure so we don't re-read the PNG.
 static PIN_CTX: OnceLock<Mutex<Option<Arc<RgbaFrame>>>> = OnceLock::new();
 
 pub fn run(frame: Arc<RgbaFrame>) -> iced::Result {
@@ -59,6 +60,7 @@ fn take_pin_context() -> Arc<RgbaFrame> {
         .expect("pin context must be stored before boot")
 }
 
+// Fit large captures inside 1200x800 without upscaling, and keep tiny ones big enough to drag.
 fn compute_initial_size(width: u32, height: u32) -> Size {
     let w = width.max(1) as f32;
     let h = height.max(1) as f32;

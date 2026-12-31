@@ -100,6 +100,7 @@ pub enum AnnotationKind {
 }
 
 impl AnnotationKind {
+    // True for redaction tools that obscure underlying pixels before vector shapes are drawn on top.
     pub fn hides_pixels(&self) -> bool {
         matches!(
             self,

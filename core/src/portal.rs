@@ -17,6 +17,8 @@ pub async fn proxy<'a>(conn: &zbus::Connection, interface: &'a str) -> io::Resul
         .map_err(io::Error::other)
 }
 
+// Subscribe to the predicted portal Request path before calling the method so fast replies
+// aren't missed.
 pub async fn request<B>(
     conn: &zbus::Connection,
     interface: &str,

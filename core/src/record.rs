@@ -65,6 +65,7 @@ mod linux {
             .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))
     }
 
+    // Connecting to the runtime socket acts as both the "already recording" check and the stop signal.
     pub fn stop_running() -> bool {
         socket_path().is_ok_and(|path| UnixStream::connect(path).is_ok())
     }
@@ -97,6 +98,7 @@ mod linux {
                         .unwrap_or(region);
                     if crop_margins(region, monitor, monitor.w as u32, monitor.h as u32).is_none() {
                         cast.close().await;
+                        // Saved restore token pointed to a different monitor, so clear it and re-prompt.
                         if saved_token.take().is_some() {
                             continue;
                         }
