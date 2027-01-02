@@ -10,7 +10,7 @@ use reticle_core::capture::Monitor;
 use reticle_core::config::Config;
 use reticle_core::record::{self, Format, Recording};
 use reticle_core::{Rect, capture, output};
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -23,13 +23,26 @@ const OUTLINE_GAP: f32 = 1.0;
 
 pub fn run(region: Rect, format: Format) -> Result<(), String> {
     match record_and_save(region, format) {
-        Ok(path) => {
-            println!("{}", path.display());
+        Ok((path, warning)) => {
+            // The terminal may be gone by now, and println! would panic before `after_save` runs.
+            let _ = writeln!(io::stdout(), "{}", path.display());
             let command = Config::load().after_save;
-            let result = output::run_after_save(&command, &path);
-            let result = result.map_err(|e| report(&e.to_string()));
-            record::notify_saved(&path);
-            result
+            if let Err(err) = output::run_after_save(&command, &path) {
+                let msg = err.to_string();
+                let _ = writeln!(io::stderr(), "{msg}");
+                record::notify("Reticle", &msg);
+            }
+            if let Some(warn) = warning {
+                let _ = writeln!(io::stderr(), "{warn}: {}", path.display());
+                record::notify_saved_with(
+                    "Recording stopped early",
+                    &format!("{warn}\nSaved to {}", path.display()),
+                    &path,
+                );
+            } else {
+                record::notify_saved(&path);
+            }
+            Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(()),
         Err(err) => Err(report(&err.to_string())),
@@ -41,10 +54,11 @@ fn report(err: &str) -> String {
     err.to_string()
 }
 
-fn record_and_save(region: Rect, format: Format) -> io::Result<PathBuf> {
+fn record_and_save(region: Rect, format: Format) -> io::Result<(PathBuf, Option<String>)> {
     if format == Format::Gif && !record::can_make_gifs() {
         return Err(io::Error::other("recording a GIF needs ffmpeg"));
     }
+    let _signals = record::install_stop_signals();
     let config = Config::load();
     if let Some(message) = config.damage_message() {
         record::notify("Reticle", &message);
@@ -57,11 +71,12 @@ fn record_and_save(region: Rect, format: Format) -> io::Result<PathBuf> {
     let path = output::timestamped_path(&config.effective_save_dir(), "mp4")?;
     let recording = record::start(region, &path, quality, fps)?;
     let recording = show_bar(recording, region);
-    recording.wait()?;
-    match format {
-        Format::Mp4 => Ok(path),
-        Format::Gif => record::convert_to_gif(&path, quality),
-    }
+    let warning = recording.wait()?;
+    let final_path = match format {
+        Format::Mp4 => path,
+        Format::Gif => record::convert_to_gif(&path, quality)?,
+    };
+    Ok((final_path, warning))
 }
 
 fn show_bar(recording: Recording, region: Rect) -> Recording {
@@ -242,6 +257,9 @@ impl Bar {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
+                if record::stop_requested() {
+                    self.stopping = true;
+                }
                 let finished = self
                     .recording
                     .lock()

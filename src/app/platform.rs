@@ -150,7 +150,7 @@ pub fn window_settings(
     height: u32,
     monitor: Option<Rect>,
 ) -> window::Settings {
-    let w = (width as f32).clamp(640.0, 1440.0);
+    let w = (width as f32).clamp(1020.0, 1440.0);
     let h = (height as f32).clamp(420.0, 900.0);
     window::Settings {
         size: iced::Size::new(w, h),

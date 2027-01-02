@@ -4,6 +4,7 @@ use iced::{Point, Rectangle, Size};
 pub const MARGIN: f32 = 14.0;
 pub const GAP: f32 = 8.0;
 const HEIGHT: f32 = 38.0;
+const WRAPPED_HEIGHT: f32 = 70.0;
 const CLEARANCE: f32 = 12.0;
 const WIDTH: f32 = 1000.0;
 
@@ -27,15 +28,15 @@ impl Bars {
 
     /// Screen rects of the two floating bars, in `[tools, actions]` order.
     pub fn rects(self, size: Size) -> [Rectangle; 2] {
-        let tools = spot_rect(size, self.tools);
-        let mut actions = spot_rect(size, self.actions);
+        let mut tools = spot_rect(size, self.tools, tools_height(size));
+        let mut actions = spot_rect(size, self.actions, HEIGHT);
         if self.tools.top == self.actions.top {
-            // Both bars share an edge: the second one stacks inward from the first.
-            actions.y = if self.tools.top {
-                tools.y + HEIGHT + GAP
+            // Both bars share an edge: the tools are always above the actions.
+            if self.tools.top {
+                actions.y = tools.y + tools.height + GAP;
             } else {
-                tools.y - HEIGHT - GAP
-            };
+                tools.y = actions.y - GAP - tools.height;
+            }
         }
         [tools, actions]
     }
@@ -50,10 +51,24 @@ pub fn single_bottom_rect(size: Size) -> Rectangle {
             side: Horizontal::Center,
             covers: false,
         },
+        HEIGHT,
     )
 }
 
-fn spot_rect(size: Size, spot: Spot) -> Rectangle {
+/// Whether the tools need a second row to fit the screen.
+pub fn tools_wrap(size: Size) -> bool {
+    size.width - 2.0 * MARGIN < 980.0
+}
+
+fn tools_height(size: Size) -> f32 {
+    if tools_wrap(size) {
+        WRAPPED_HEIGHT
+    } else {
+        HEIGHT
+    }
+}
+
+fn spot_rect(size: Size, spot: Spot, height: f32) -> Rectangle {
     let width = WIDTH.min((size.width - 2.0 * MARGIN).max(0.0));
     let x = match spot.side {
         Horizontal::Left => MARGIN,
@@ -63,13 +78,13 @@ fn spot_rect(size: Size, spot: Spot) -> Rectangle {
     let y = if spot.top {
         MARGIN
     } else {
-        size.height - MARGIN - HEIGHT
+        size.height - MARGIN - height
     };
     Rectangle {
         x,
         y,
         width,
-        height: HEIGHT,
+        height,
     }
 }
 
@@ -77,8 +92,8 @@ pub fn place(size: Size, crop: Rectangle) -> Bars {
     let above = crop.y;
     let below = size.height - crop.y - crop.height;
     Bars {
-        tools: spot(size, crop, true, above, below),
-        actions: spot(size, crop, false, below, above),
+        tools: spot(size, crop, true, tools_height(size), above, below),
+        actions: spot(size, crop, false, HEIGHT, below, above),
     }
 }
 
@@ -124,16 +139,16 @@ pub fn beside(size: Size, crop: Rectangle, panel: Size) -> Point {
     )
 }
 
-fn spot(size: Size, crop: Rectangle, top: bool, own: f32, other: f32) -> Spot {
-    let one_row = MARGIN + HEIGHT + CLEARANCE;
-    let two_rows = one_row + HEIGHT + GAP;
+fn spot(size: Size, crop: Rectangle, top: bool, height: f32, own: f32, other: f32) -> Spot {
+    let alone = MARGIN + height + CLEARANCE;
+    let stacked = MARGIN + tools_height(size) + GAP + HEIGHT + CLEARANCE;
     let left = crop.x;
     let right = size.width - crop.x - crop.width;
     let centered = (size.width + WIDTH) / 2.0 + CLEARANCE;
     let beside = WIDTH + MARGIN + CLEARANCE;
-    let (top, side, covers) = if own >= one_row || left >= centered || right >= centered {
+    let (top, side, covers) = if own >= alone || left >= centered || right >= centered {
         (top, Horizontal::Center, false)
-    } else if other >= two_rows {
+    } else if other >= stacked {
         (!top, Horizontal::Center, false)
     } else if right >= beside {
         (top, Horizontal::Right, false)
@@ -223,8 +238,23 @@ mod tests {
         let high = placed(400.0, 0.0, 900.0, 380.0);
         assert!(!high.tools.top && !high.actions.top);
         let [tools, actions] = high.rects(SCREEN);
-        assert_eq!(tools.y, SCREEN.height - MARGIN - HEIGHT);
-        assert_eq!(actions.y, SCREEN.height - MARGIN - 2.0 * HEIGHT - GAP);
+        assert_eq!(actions.y, SCREEN.height - MARGIN - HEIGHT);
+        assert_eq!(tools.y, SCREEN.height - MARGIN - 2.0 * HEIGHT - GAP);
+    }
+
+    #[test]
+    fn a_wrapped_toolbar_never_covers_the_selection_unnoticed() {
+        let small = Size::new(911.0, 512.0);
+        for (top, height) in [(70.0, 430.0), (70.0, 300.0), (100.0, 300.0), (0.0, 380.0)] {
+            let crop = rect(0.0, top, 911.0, height);
+            let bars = place(small, crop);
+            let [tools, actions] = bars.rects(small);
+            assert_eq!((tools.height, actions.height), (70.0, HEIGHT));
+            assert!(!tools.intersects(&actions));
+            for (spot, bar) in [(bars.tools, tools), (bars.actions, actions)] {
+                assert_eq!(spot.covers, bar.intersects(&crop), "{crop:?}");
+            }
+        }
     }
 
     #[test]

@@ -17,11 +17,15 @@ use reticle_core::output;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+const MIN_ZOOM: f32 = 0.35;
+const MAX_ZOOM: f32 = 5.0;
+
 // Stashes the decoded frame for iced's zero-arg boot closure so we don't re-read the PNG.
 static PIN_CTX: OnceLock<Mutex<Option<Arc<RgbaFrame>>>> = OnceLock::new();
 
 pub fn run(frame: Arc<RgbaFrame>) -> iced::Result {
-    let initial_size = compute_initial_size(frame.width, frame.height);
+    let scale_factor = reticle_core::capture::primary_scale();
+    let initial_size = compute_initial_size(frame.width, frame.height, scale_factor);
     let slot = PIN_CTX.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = slot.lock() {
         *guard = Some(frame);
@@ -60,12 +64,17 @@ fn take_pin_context() -> Arc<RgbaFrame> {
         .expect("pin context must be stored before boot")
 }
 
-// Fit large captures inside 1200x800 without upscaling, and keep tiny ones big enough to drag.
-fn compute_initial_size(width: u32, height: u32) -> Size {
-    let w = width.max(1) as f32;
-    let h = height.max(1) as f32;
-    let scale = (1200.0 / w).min(800.0 / h).min(1.0);
-    Size::new((w * scale).max(140.0), (h * scale).max(90.0))
+// Fit large captures inside 1200x800 logical pixels without upscaling, and keep tiny ones draggable.
+fn compute_initial_size(width: u32, height: u32, scale_factor: f32) -> Size {
+    let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let w = width.max(1) as f32 / scale_factor;
+    let h = height.max(1) as f32 / scale_factor;
+    let fit = (1200.0 / w).min(800.0 / h).min(1.0);
+    Size::new((w * fit).max(140.0), (h * fit).max(90.0))
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +82,12 @@ struct Toast {
     text: String,
     is_error: bool,
     expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct ActionDone {
+    message: String,
+    warning: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,11 +103,13 @@ enum PinMessage {
     OcrEdited(text_editor::Action),
     OcrCopy,
     OcrClose,
-    ActionFinished(Result<String, String>),
+    ActionFinished(Result<ActionDone, String>),
     ZoomDelta(f32),
     OpacityDelta(f32),
     ResetView,
     ToastTick,
+    WindowOpened(window::Id),
+    ScaleChanged(f32),
     Resized(Size),
     Close,
 }
@@ -100,6 +117,7 @@ enum PinMessage {
 struct PinApp {
     frame: Arc<RgbaFrame>,
     handle: image::Handle,
+    scale_factor: f32,
     base_size: Size,
     size: Size,
     zoom: f32,
@@ -116,7 +134,8 @@ impl PinApp {
     fn boot() -> (Self, Task<PinMessage>) {
         let frame = take_pin_context();
         let handle = image::Handle::from_rgba(frame.width, frame.height, frame.pixels.clone());
-        let base_size = compute_initial_size(frame.width, frame.height);
+        let scale_factor = reticle_core::capture::primary_scale();
+        let base_size = compute_initial_size(frame.width, frame.height, scale_factor);
         let config = Config::load();
         let toast = config.damage_message().map(|text| Toast {
             text,
@@ -127,6 +146,7 @@ impl PinApp {
             Self {
                 frame,
                 handle,
+                scale_factor,
                 base_size,
                 size: base_size,
                 zoom: 1.0,
@@ -170,8 +190,12 @@ impl PinApp {
                 | keyboard::Event::KeyReleased { .. }
                 | keyboard::Event::ModifiersChanged(_)),
             ) => Some(PinMessage::KeyEvent(ev)),
+            iced::Event::Window(window::Event::Rescaled(scale)) => {
+                Some(PinMessage::ScaleChanged(scale))
+            }
             _ => None,
         })];
+        subs.push(window::open_events().map(PinMessage::WindowOpened));
         subs.push(window::resize_events().map(|(_, size)| PinMessage::Resized(size)));
         if self.toast.is_some() {
             subs.push(time::every(Duration::from_millis(350)).map(|_| PinMessage::ToastTick));
@@ -206,7 +230,7 @@ impl PinApp {
     }
 
     fn apply_zoom(&mut self, next_zoom: f32) -> Task<PinMessage> {
-        self.zoom = next_zoom.clamp(0.35, 3.0);
+        self.zoom = next_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         self.size = Size::new(
             (self.base_size.width * self.zoom).max(120.0),
             (self.base_size.height * self.zoom).max(80.0),
@@ -250,16 +274,19 @@ impl PinApp {
                     self.shift_down = modifiers.shift();
                     Task::none()
                 }
-                keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                keyboard::Event::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    ..
+                } => {
                     self.shift_down = modifiers.shift();
+                    let latin = key.to_latin(physical_key).map(|ch| ch.to_ascii_lowercase());
                     if self.ocr_box.is_some() {
                         if matches!(key, Key::Named(Named::Escape)) {
                             return self.update(PinMessage::OcrClose);
                         }
-                        if modifiers.control()
-                            && let Key::Character(ref c) = key
-                            && c.eq_ignore_ascii_case("c")
-                        {
+                        if modifiers.control() && latin == Some('c') {
                             return self.update(PinMessage::OcrCopy);
                         }
                         return Task::none();
@@ -267,29 +294,26 @@ impl PinApp {
                     if matches!(key, Key::Named(Named::Escape)) {
                         return iced::exit();
                     }
-                    if modifiers.control()
-                        && let Key::Character(ref c) = key
-                    {
-                        return match c.to_ascii_lowercase().as_str() {
-                            "c" => self.update(PinMessage::CopyImage),
-                            "s" => self.update(PinMessage::SaveImage),
-                            "o" => self.update(PinMessage::OcrRead),
+                    if modifiers.control() {
+                        return match latin {
+                            Some('c') => self.update(PinMessage::CopyImage),
+                            Some('s') => self.update(PinMessage::SaveImage),
+                            Some('o') => self.update(PinMessage::OcrRead),
                             _ => Task::none(),
                         };
                     }
                     match key {
                         Key::Named(Named::Enter) => self.update(PinMessage::CopyImage),
-                        Key::Character(ref c) => match c.to_ascii_lowercase().as_str() {
-                            "q" => iced::exit(),
-                            "o" => self.update(PinMessage::OcrRead),
-                            "+" | "=" => self.update(PinMessage::ZoomDelta(0.10)),
-                            "-" | "_" => self.update(PinMessage::ZoomDelta(-0.10)),
-                            "0" => self.update(PinMessage::ResetView),
-                            "[" => self.update(PinMessage::OpacityDelta(-0.10)),
-                            "]" => self.update(PinMessage::OpacityDelta(0.10)),
+                        _ => match latin {
+                            Some('q') => iced::exit(),
+                            Some('o') => self.update(PinMessage::OcrRead),
+                            Some('+' | '=') => self.update(PinMessage::ZoomDelta(0.10)),
+                            Some('-' | '_') => self.update(PinMessage::ZoomDelta(-0.10)),
+                            Some('0') => self.update(PinMessage::ResetView),
+                            Some('[') => self.update(PinMessage::OpacityDelta(-0.10)),
+                            Some(']') => self.update(PinMessage::OpacityDelta(0.10)),
                             _ => Task::none(),
                         },
-                        _ => Task::none(),
                     }
                 }
             },
@@ -318,7 +342,10 @@ impl PinApp {
                             let png = output::encode_png(&frame).map_err(|e| e.to_string())?;
                             output::copy_png_to_clipboard(&png, &frame)
                                 .map_err(|e| e.to_string())?;
-                            Ok::<String, String>("Copied".to_string())
+                            Ok::<ActionDone, String>(ActionDone {
+                                message: "Copied".to_string(),
+                                warning: None,
+                            })
                         })
                         .await
                         .map_err(|e| e.to_string())?
@@ -340,12 +367,16 @@ impl PinApp {
                             let png = output::encode_png(&frame).map_err(|e| e.to_string())?;
                             let saved =
                                 output::save_png(&png, &dir, None).map_err(|e| e.to_string())?;
-                            output::run_after_save(&after_save, &saved)
-                                .map_err(|e| e.to_string())?;
-                            Ok::<String, String>(format!(
-                                "Saved {}",
-                                saved.file_name().and_then(|n| n.to_str()).unwrap_or("PNG")
-                            ))
+                            let warning = output::run_after_save(&after_save, &saved)
+                                .err()
+                                .map(|e| e.to_string());
+                            Ok::<ActionDone, String>(ActionDone {
+                                message: format!(
+                                    "Saved {}",
+                                    saved.file_name().and_then(|n| n.to_str()).unwrap_or("PNG")
+                                ),
+                                warning,
+                            })
                         })
                         .await
                         .map_err(|e| e.to_string())?
@@ -407,7 +438,10 @@ impl PinApp {
             PinMessage::ActionFinished(res) => {
                 self.busy = false;
                 match res {
-                    Ok(msg) => self.set_toast(msg, false),
+                    Ok(done) => match done.warning {
+                        Some(warn) => self.set_toast(warn, true),
+                        None => self.set_toast(done.message, false),
+                    },
                     Err(err) => self.set_toast(err, true),
                 }
                 Task::none()
@@ -422,9 +456,26 @@ impl PinApp {
                 }
                 Task::none()
             }
+            PinMessage::WindowOpened(id) => window::scale_factor(id).map(PinMessage::ScaleChanged),
+            PinMessage::ScaleChanged(scale) => {
+                if !scale.is_finite() || scale <= 0.0 || (scale - self.scale_factor).abs() <= 0.001
+                {
+                    return Task::none();
+                }
+                self.scale_factor = scale;
+                self.base_size = compute_initial_size(self.frame.width, self.frame.height, scale);
+                self.apply_zoom(self.zoom)
+            }
             PinMessage::Resized(size) => {
                 if self.ocr_box.is_none() {
                     self.size = size;
+                    if self.base_size.width > 0.0 && self.base_size.height > 0.0 {
+                        let ratio = (size.width / self.base_size.width)
+                            .min(size.height / self.base_size.height);
+                        if ratio.is_finite() && ratio > 0.0 {
+                            self.zoom = ratio.clamp(MIN_ZOOM, MAX_ZOOM);
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -548,6 +599,7 @@ mod tests {
         let mut app = PinApp {
             handle: image::Handle::from_rgba(200, 100, frame.pixels.clone()),
             frame,
+            scale_factor: 1.0,
             base_size: Size::new(200.0, 100.0),
             size: Size::new(200.0, 100.0),
             zoom: 1.0,
@@ -573,5 +625,50 @@ mod tests {
         let _ = app.update(PinMessage::Resized(resized_by_hand));
         let _ = app.update(PinMessage::OcrFinished(Ok("helo".to_string())));
         assert_eq!(app.window_size(), resized_by_hand);
+    }
+
+    #[test]
+    fn hidpi_scale_sizes_pin_in_logical_pixels_and_zoom_keeps_hand_resize() {
+        let frame = Arc::new(RgbaFrame::new_filled(800, 600, ColorRgba::BLACK));
+        let base_size = compute_initial_size(800, 600, 1.0);
+        let mut app = PinApp {
+            handle: image::Handle::from_rgba(800, 600, frame.pixels.clone()),
+            frame,
+            scale_factor: 1.0,
+            base_size,
+            size: base_size,
+            zoom: 1.0,
+            opacity: 1.0,
+            hovered: false,
+            shift_down: false,
+            toast: None,
+            config: Config::default(),
+            busy: false,
+            ocr_box: None,
+        };
+        let _ = app.update(PinMessage::ScaleChanged(2.0));
+        assert_eq!(app.base_size, Size::new(400.0, 300.0));
+        assert_eq!(app.size, Size::new(400.0, 300.0));
+        assert!((app.zoom - 1.0).abs() < 1e-4);
+
+        // Hand-resize to 1000x750 (250%), then scroll up one notch to 260%.
+        let _ = app.update(PinMessage::Resized(Size::new(1000.0, 750.0)));
+        assert!((app.zoom - 2.5).abs() < 1e-4);
+        let _ = app.update(PinMessage::ZoomDelta(0.10));
+        assert!((app.zoom - 2.6).abs() < 1e-4);
+        assert!((app.size.width - 1040.0).abs() < 1e-2);
+        assert!((app.size.height - 780.0).abs() < 1e-2);
+
+        // Non-Latin layout shortcut (physical Q key) still closes the pin.
+        let quit_task = app.update(PinMessage::KeyEvent(keyboard::Event::KeyPressed {
+            key: Key::Character("љ".into()),
+            modified_key: Key::Character("љ".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyQ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }));
+        assert_eq!(quit_task.units(), 1);
     }
 }

@@ -6,13 +6,35 @@ fn test_app(config: Config) -> App {
     let ctx = LaunchContext {
         initial_crop: Some(frame.full_rect()),
         frame: Arc::new(frame),
+        config,
         save_path: None,
         is_overlay: false,
+        remember_region: false,
         monitor: None,
         record: None,
         color_picker: false,
     };
-    App::new(ctx, config).0
+    App::new(ctx, None).0
+}
+
+fn test_overlay(config: Config) -> App {
+    let frame = RgbaFrame::new_filled(400, 300, ColorRgba::BLACK);
+    let ctx = LaunchContext {
+        initial_crop: None,
+        frame: Arc::new(frame),
+        config,
+        save_path: None,
+        is_overlay: true,
+        remember_region: true,
+        monitor: None,
+        record: None,
+        color_picker: false,
+    };
+    App::new(ctx, None).0
+}
+
+fn unmapped_key() -> keyboard::key::Physical {
+    keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified)
 }
 
 #[test]
@@ -84,7 +106,11 @@ fn ocr_text_opens_a_box_that_escape_closes() {
     let mut app = test_app(Config::default());
     let _ = app.update(Message::OcrFinished(Ok("helo".to_string())));
     assert!(app.ocr_box.is_some());
-    let _ = app.handle_key_pressed(Key::Named(Named::Escape), keyboard::Modifiers::empty());
+    let _ = app.handle_key_pressed(
+        Key::Named(Named::Escape),
+        unmapped_key(),
+        keyboard::Modifiers::empty(),
+    );
     assert!(app.ocr_box.is_none());
 }
 
@@ -98,7 +124,7 @@ fn keys_typed_while_the_ocr_box_is_open_do_nothing_else() {
         Key::Named(Named::Delete),
         Key::Character("c".into()),
     ] {
-        let _ = app.handle_key_pressed(pressed, keyboard::Modifiers::empty());
+        let _ = app.handle_key_pressed(pressed, unmapped_key(), keyboard::Modifiers::empty());
         assert!(!app.busy_ocr);
         assert!(app.ocr_box.is_some());
         assert!(app.doc.annotations.is_empty());
@@ -198,7 +224,7 @@ fn keys_typed_into_a_label_do_nothing_else() {
         Key::Named(Named::Delete),
         Key::Named(Named::Enter),
     ] {
-        let _ = app.handle_key_pressed(key, keyboard::Modifiers::empty());
+        let _ = app.handle_key_pressed(key, unmapped_key(), keyboard::Modifiers::empty());
     }
     assert!(
         app.pending_text
@@ -236,7 +262,10 @@ fn a_failed_export_keeps_the_editor_open() {
     }
     let mut app = test_app(Config::default());
     let task = app.update(Message::ExportFinished {
-        result: Ok("Saved".to_string()),
+        result: Ok(ExportSuccess {
+            message: "Saved".to_string(),
+            warning: None,
+        }),
         exit_after: true,
     });
     assert_eq!(task.units(), 1);
@@ -252,30 +281,50 @@ fn exits(app: &mut App, message: Message) -> bool {
     app.update(message).units() == 1
 }
 
-fn hold_escape(app: &mut App) -> bool {
+fn hold_key(
+    app: &mut App,
+    key: Key,
+    code: keyboard::key::Code,
+    modifiers: keyboard::Modifiers,
+    status: iced::event::Status,
+) -> bool {
     let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
-        key: Key::Named(Named::Escape),
-        modified_key: Key::Named(Named::Escape),
-        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        modified_key: key.clone(),
+        key,
+        physical_key: keyboard::key::Physical::Code(code),
         location: keyboard::Location::Standard,
-        modifiers: keyboard::Modifiers::empty(),
+        modifiers,
         text: None,
         repeat: false,
     });
-    let message = editor_event(event, iced::event::Status::Captured, window::Id::unique());
-    exits(app, message.expect("escape is always handled"))
+    let message = editor_event(event, status, window::Id::unique());
+    exits(app, message.expect("the press is handled"))
 }
 
-fn release_escape(app: &mut App) {
+fn release_key(app: &mut App, key: Key, code: keyboard::key::Code) {
     let event = iced::Event::Keyboard(keyboard::Event::KeyReleased {
-        key: Key::Named(Named::Escape),
-        modified_key: Key::Named(Named::Escape),
-        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        modified_key: key.clone(),
+        key,
+        physical_key: keyboard::key::Physical::Code(code),
         location: keyboard::Location::Standard,
         modifiers: keyboard::Modifiers::empty(),
     });
     let message = editor_event(event, iced::event::Status::Captured, window::Id::unique());
     let _ = app.update(message.expect("the release is always handled"));
+}
+
+fn hold_escape(app: &mut App) -> bool {
+    hold_key(
+        app,
+        Key::Named(Named::Escape),
+        keyboard::key::Code::Escape,
+        keyboard::Modifiers::empty(),
+        iced::event::Status::Captured,
+    )
+}
+
+fn release_escape(app: &mut App) {
+    release_key(app, Key::Named(Named::Escape), keyboard::key::Code::Escape);
 }
 
 fn escape_exits(app: &mut App) -> bool {
@@ -284,9 +333,14 @@ fn escape_exits(app: &mut App) -> bool {
     exits
 }
 
-fn saved(result: Result<String, String>) -> Message {
+fn saved(result: Result<&str, &str>) -> Message {
     Message::ExportFinished {
-        result,
+        result: result
+            .map(|msg| ExportSuccess {
+                message: msg.to_string(),
+                warning: None,
+            })
+            .map_err(str::to_string),
         exit_after: false,
     }
 }
@@ -302,7 +356,7 @@ fn escape_exits_at_once_when_nothing_is_drawn() {
     let mut app = test_app(Config::default());
     draw(&mut app);
     let _ = app.update(Message::SaveImage);
-    let _ = app.update(saved(Ok("Saved".to_string())));
+    let _ = app.update(saved(Ok("Saved")));
     let _ = app.update(Message::Undo);
     assert!(escape_exits(&mut app));
 }
@@ -385,11 +439,11 @@ fn only_a_finished_export_makes_edits_safe() {
         assert!(app.busy_export);
         assert!(!escape_exits(&mut app));
         app.toast = None;
-        let _ = app.update(saved(Err("disk full".to_string())));
+        let _ = app.update(saved(Err("disk full")));
         assert!(!escape_exits(&mut app));
         app.toast = None;
         let _ = app.update(Message::SaveImage);
-        let _ = app.update(saved(Ok("Saved".to_string())));
+        let _ = app.update(saved(Ok("Saved")));
         assert!(escape_exits(&mut app));
     }
 }
@@ -400,7 +454,7 @@ fn an_edit_made_during_a_save_is_still_unsaved() {
     draw(&mut app);
     let _ = app.update(Message::SaveImage);
     draw(&mut app);
-    let _ = app.update(saved(Ok("Saved".to_string())));
+    let _ = app.update(saved(Ok("Saved")));
     assert!(!escape_exits(&mut app));
     app.toast = None;
     let _ = app.update(Message::Undo);
@@ -524,4 +578,227 @@ fn slice_frame_into_tiles_covers_exact_dimensions_under_sync_cap() {
         }
         assert_eq!(total_h, fh);
     }
+}
+
+#[test]
+fn non_latin_layout_triggers_shortcuts_via_physical_key() {
+    let mut app = test_app(Config::default());
+    let _ = app.handle_key_pressed(
+        Key::Character("ц".into()),
+        keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+        keyboard::Modifiers::empty(),
+    );
+    assert_eq!(app.active_tool, ToolKind::Censor);
+
+    let _ = app.handle_key_pressed(
+        Key::Character("с".into()),
+        keyboard::key::Physical::Code(keyboard::key::Code::KeyS),
+        keyboard::Modifiers::CTRL,
+    );
+    assert!(app.busy_export);
+}
+
+#[test]
+fn first_crop_restores_the_remembered_tool() {
+    let cfg = Config {
+        last_tool: Some("censor".to_string()),
+        last_region: Some([20.0, 20.0, 100.0, 80.0]),
+        ..Config::default()
+    };
+
+    let mut dragged = test_overlay(cfg.clone());
+    assert_eq!(dragged.active_tool, ToolKind::Select);
+    let _ = dragged.update(Message::SetCrop(Some(Rect::new(10.0, 10.0, 80.0, 60.0))));
+    assert_eq!(dragged.active_tool, ToolKind::Censor);
+
+    let mut full = test_overlay(cfg.clone());
+    let _ = full.update(Message::SelectFullScreen);
+    assert_eq!(full.active_tool, ToolKind::Censor);
+
+    let mut repeated = test_overlay(cfg);
+    let _ = repeated.update(Message::RepeatLastRegion);
+    assert_eq!(repeated.active_tool, ToolKind::Censor);
+}
+
+#[test]
+fn after_save_warning_still_marks_edits_saved_and_respects_save_exits() {
+    let mut app = test_app(Config::default());
+    draw(&mut app);
+    let _ = app.update(Message::SaveImage);
+    let task = app.update(Message::ExportFinished {
+        result: Ok(ExportSuccess {
+            message: "Saved /tmp/a.png".to_string(),
+            warning: Some("Saved, but could not run dropline: not found".to_string()),
+        }),
+        exit_after: false,
+    });
+    assert_eq!(task.units(), 0);
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|t| t.is_error && t.text.contains("Saved, but could not run"))
+    );
+    // Edits were saved, so Esc exits immediately without asking to discard.
+    assert!(escape_exits(&mut app));
+
+    let mut exiting = test_app(Config::default());
+    draw(&mut exiting);
+    let _ = exiting.update(Message::SaveImage);
+    let task = exiting.update(Message::ExportFinished {
+        result: Ok(ExportSuccess {
+            message: "Saved /tmp/a.png".to_string(),
+            warning: Some("Saved, but could not run dropline: not found".to_string()),
+        }),
+        exit_after: true,
+    });
+    // Windows has no notifications, so the editor stays open to show the warning.
+    assert_eq!(task.units(), usize::from(!cfg!(windows)));
+}
+
+#[test]
+fn clamp_region_returns_none_when_outside_smaller_screen() {
+    assert_eq!(
+        clamp_region([3000.0, 200.0, 600.0, 400.0], 1920, 1080),
+        None
+    );
+    assert_eq!(
+        clamp_region([1918.0, 200.0, 600.0, 400.0], 1920, 1080),
+        None
+    );
+    assert_eq!(
+        clamp_region([1500.0, 200.0, 600.0, 400.0], 1920, 1080),
+        Some(Rect::new(1500.0, 200.0, 420.0, 400.0))
+    );
+}
+
+#[test]
+fn opened_file_does_not_overwrite_remembered_region() {
+    let saved_region = [50.0, 60.0, 120.0, 90.0];
+    let mut file_app = test_app(Config {
+        last_region: Some(saved_region),
+        ..Config::default()
+    });
+    let _ = file_app.update(Message::CopyAndExit);
+    assert_eq!(file_app.config.last_region, Some(saved_region));
+
+    let mut overlay_app = test_overlay(Config {
+        last_region: Some(saved_region),
+        ..Config::default()
+    });
+    let _ = overlay_app.update(Message::SetCrop(Some(Rect::new(10.0, 20.0, 200.0, 150.0))));
+    let _ = overlay_app.update(Message::CopyAndExit);
+    assert_eq!(
+        overlay_app.config.last_region,
+        Some([10.0, 20.0, 200.0, 150.0])
+    );
+}
+
+#[test]
+fn record_asks_before_discarding_unsaved_edits() {
+    let mut app = test_overlay(Config::default());
+    let _ = app.update(Message::SetCrop(Some(Rect::new(10.0, 10.0, 200.0, 150.0))));
+    draw(&mut app);
+    app.bars_hidden = true;
+    let task = app.update(Message::Record(Format::Mp4));
+    assert_eq!(task.units(), 0);
+    assert!(!app.bars_hidden);
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|t| t.is_error && t.text == RECORD_DISCARD_QUESTION)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_held_record_shortcut_asks_but_only_a_second_press_discards() {
+    use keyboard::key::Code;
+    let ctrl = keyboard::Modifiers::CTRL;
+    let ignored = iced::event::Status::Ignored;
+    for (key, code, modifiers) in [
+        (Key::Character("r".into()), Code::KeyR, ctrl),
+        (Key::Character("g".into()), Code::KeyG, ctrl),
+        (
+            Key::Named(Named::Enter),
+            Code::Enter,
+            keyboard::Modifiers::empty(),
+        ),
+    ] {
+        let mut app = test_overlay(Config::default());
+        app.record = Some(Format::Mp4);
+        app.desktop = Some(Rect::new(0.0, 0.0, 400.0, 300.0));
+        draw(&mut app);
+        for _ in 0..5 {
+            assert!(!hold_key(&mut app, key.clone(), code, modifiers, ignored));
+        }
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.text == RECORD_DISCARD_QUESTION)
+        );
+        release_key(&mut app, key.clone(), code);
+        // Starts this test binary instead of a recorder; it rejects the arguments and quits.
+        assert!(hold_key(&mut app, key, code, modifiers, ignored));
+    }
+}
+
+#[test]
+fn dropping_the_selection_keeps_the_drawing_tool() {
+    let crop = Some(Rect::new(10.0, 10.0, 80.0, 60.0));
+    let mut app = test_overlay(Config::default());
+    for message in [
+        Message::SetCrop(crop),
+        Message::SelectTool(ToolKind::Censor),
+        Message::SelectTool(ToolKind::Select),
+        Message::SetCrop(None),
+    ] {
+        let _ = app.update(message);
+    }
+    assert_eq!(app.active_tool, ToolKind::Select);
+    assert_eq!(app.config.last_tool.as_deref(), Some("censor"));
+    let _ = app.update(Message::SetCrop(crop));
+    assert_eq!(app.active_tool, ToolKind::Censor);
+
+    let mut old_settings = test_overlay(Config {
+        last_tool: Some("select".to_string()),
+        ..Config::default()
+    });
+    let _ = old_settings.update(Message::SetCrop(crop));
+    assert_eq!(old_settings.active_tool, ToolKind::Arrow);
+}
+
+#[test]
+fn pref_saver_patches_disk_and_flushes_on_drop() {
+    let dir = std::env::temp_dir().join(format!("reticle-pref-saver-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("config.json");
+    let external = Config {
+        after_save: vec!["notify".to_string(), "{file}".to_string()],
+        ..Config::default()
+    };
+    external.save_to(&path).expect("save external");
+
+    {
+        let saver = PrefSaver::new(path.clone());
+        saver.queue(ConfigPatch {
+            last_tool: Some("blur".to_string()),
+            ..ConfigPatch::default()
+        });
+        saver.queue(ConfigPatch {
+            default_stroke: Some(7.0),
+            ..ConfigPatch::default()
+        });
+    }
+
+    let reloaded = Config::load_from(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(reloaded.last_tool.as_deref(), Some("blur"));
+    assert_eq!(reloaded.default_stroke, 7.0);
+    assert_eq!(reloaded.after_save, external.after_save);
+}
+
+#[test]
+fn editor_window_starts_wide_enough_for_toolbar() {
+    let small = window_settings(false, 400, 300, None);
+    assert!(small.size.width >= 1020.0);
 }

@@ -81,6 +81,36 @@ impl App {
         if let Some(ocr_box) = &self.ocr_box {
             return self.view_ocr_box(ocr_box, size);
         }
+        if self.color_mode {
+            if let Some(toast) = &self.toast {
+                let color = if toast.is_error {
+                    theme::DANGER
+                } else {
+                    theme::SUCCESS
+                };
+                let pill = container(text(&toast.text).size(12).color(color))
+                    .padding([6, 10])
+                    .style(theme::toolbar_pill());
+                return column![
+                    bar_row(
+                        pill.into(),
+                        Horizontal::Center,
+                        Padding {
+                            top: bars::MARGIN,
+                            right: bars::MARGIN,
+                            bottom: 0.0,
+                            left: bars::MARGIN,
+                        },
+                    ),
+                    space().height(Fill),
+                ]
+                .width(Fill)
+                .height(Fill)
+                .into();
+            }
+            return space().width(Fill).height(Fill).into();
+        }
+        let wrap = bars::tools_wrap(size);
         let spots = self
             .doc
             .crop
@@ -101,7 +131,7 @@ impl App {
 
         if let Some(spot) = tools.filter(|spot| spot.top) {
             col = col.push(bar_row(
-                self.view_top_toolbar(),
+                self.view_top_toolbar(wrap),
                 spot.side,
                 Padding {
                     top: 2.0 + 12.0 * self.toolbar_slide,
@@ -164,7 +194,7 @@ impl App {
 
         if let Some(spot) = tools.filter(|spot| !spot.top) {
             col = col.push(bar_row(
-                self.view_top_toolbar(),
+                self.view_top_toolbar(wrap),
                 spot.side,
                 Padding {
                     top: 0.0,
@@ -217,7 +247,7 @@ impl App {
         )
     }
 
-    fn view_top_toolbar(&self) -> Element<'_, Message> {
+    fn view_top_toolbar(&self, wrap: bool) -> Element<'_, Message> {
         let mut tools_row = row![].spacing(TOOL_SPACING).align_y(Alignment::Center);
         for (idx, tool) in ToolKind::ALL.into_iter().enumerate() {
             let active = self.active_tool == tool;
@@ -346,17 +376,28 @@ impl App {
         .spacing(2)
         .align_y(Alignment::Center);
 
-        let bar = row![
-            tools,
-            v_divider(),
-            swatches,
-            v_divider(),
-            strokes,
-            v_divider(),
-            actions,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let bar: Element<'_, Message> = if wrap {
+            row![tools, swatches, strokes, actions]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(6)
+                .align_x(Horizontal::Center)
+                .into()
+        } else {
+            row![
+                tools,
+                v_divider(),
+                swatches,
+                v_divider(),
+                strokes,
+                v_divider(),
+                actions,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        };
 
         container(bar)
             .padding([6, 10])

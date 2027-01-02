@@ -408,3 +408,71 @@ fn constrain_angle_45_snaps_near_cardinal_and_diagonal() {
     let diag = constrain_angle_45(start, Point::new(50.0, 46.0));
     assert!((diag.x - diag.y).abs() < 1e-2);
 }
+
+#[test]
+fn shift_drag_near_edge_keeps_square_and_45_degree_angle() {
+    let frame = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+    let start = Point::new(100.0, 800.0);
+
+    let sq = constrain_square_in(start, Point::new(600.0, 900.0), frame);
+    assert!((sq.x - 380.0).abs() < 1e-3);
+    assert!((sq.y - 1080.0).abs() < 1e-3);
+    assert!(((sq.x - start.x).abs() - (sq.y - start.y).abs()).abs() < 1e-3);
+
+    let diag = constrain_angle_45_in(start, Point::new(600.0, 1280.0), frame);
+    assert!((diag.x - 380.0).abs() < 1e-2);
+    assert!((diag.y - 1080.0).abs() < 1e-2);
+    assert!(((diag.x - start.x).abs() - (diag.y - start.y).abs()).abs() < 1e-2);
+}
+
+#[test]
+fn x_key_copies_hovered_color_on_non_latin_layout() {
+    let frame = Arc::new(RgbaFrame::new_filled(
+        100,
+        100,
+        ColorRgba::rgb(0x12, 0x34, 0x56),
+    ));
+    let doc = Document::new(None);
+    let snap_map = SnapMap::default();
+    let program = ReticleCanvas {
+        base_frame: &frame,
+        snap_map: &snap_map,
+        snap_enabled: true,
+        color_mode: true,
+        doc: &doc,
+        active_tool: ToolKind::Select,
+        active_color: ColorRgba::RED,
+        stroke_width: 4.0,
+        selected_annotation: None,
+        pending_text_pos: None,
+        beautify: false,
+        frame_radius: 12.0,
+        hover_box_anim: None,
+        bars_hidden: false,
+    };
+    assert!(program.bar_obstacles(Size::new(100.0, 100.0)).is_empty());
+
+    let mut state = CanvasState {
+        last_hover_img: Some(Point::new(10.0, 10.0)),
+        ..CanvasState::default()
+    };
+    let event = Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Character("џ".into()),
+        modified_key: iced::keyboard::Key::Character("џ".into()),
+        physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyX),
+        location: iced::keyboard::Location::Standard,
+        modifiers: iced::keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let bounds = Rectangle::with_size(Size::new(100.0, 100.0));
+    let msg = canvas::Program::update(
+        &program,
+        &mut state,
+        &event,
+        bounds,
+        mouse::Cursor::Unavailable,
+    )
+    .and_then(|action| action.into_inner().0);
+    assert!(matches!(msg, Some(Message::CopyHexValue(ref hex)) if hex == "#123456"));
+}

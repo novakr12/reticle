@@ -14,7 +14,7 @@ use iced::{Subscription, Task, Theme, window};
 use platform::{spawn_pinned_preview, spawn_recorder};
 use reticle_core::annotations::{Annotation, AnnotationKind, Document, ToolKind};
 use reticle_core::capture::Monitor;
-use reticle_core::config::Config;
+use reticle_core::config::{Config, ConfigPatch};
 use reticle_core::detect::SnapMap;
 use reticle_core::output;
 use reticle_core::record::Format;
@@ -22,7 +22,8 @@ use reticle_core::render::{self, ExportStyle};
 use reticle_core::updates::{self, UpdateCheck};
 use reticle_core::{ColorRgba, Point, Rect, RgbaFrame};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
@@ -34,6 +35,7 @@ const TOOL_SLOT_WIDTHS: [f32; 10] = [48.0, 48.0, 40.0, 64.0, 58.0, 40.0, 42.0, 3
 const TOOL_SPACING: f32 = 2.0;
 const SLOT_HEIGHT: f32 = 26.0;
 const DISCARD_QUESTION: &str = "Press Esc again to discard your edits";
+const RECORD_DISCARD_QUESTION: &str = "Press Record again to discard your edits";
 const PLAIN_ARROW: mouse::Interaction = if cfg!(target_os = "linux") {
     mouse::Interaction::ContextMenu
 } else {
@@ -134,11 +136,85 @@ pub fn clamp_region(raw: [f32; 4], width: u32, height: u32) -> Option<Rect> {
     if raw.iter().any(|v| !v.is_finite()) || raw[2] < 4.0 || raw[3] < 4.0 || fw < 4.0 || fh < 4.0 {
         return None;
     }
-    let x = raw[0].clamp(0.0, fw - 4.0);
-    let y = raw[1].clamp(0.0, fh - 4.0);
-    let w = raw[2].clamp(4.0, fw - x);
-    let h = raw[3].clamp(4.0, fh - y);
-    Some(Rect::new(x, y, w, h).to_whole_pixels())
+    let x0 = raw[0].clamp(0.0, fw);
+    let y0 = raw[1].clamp(0.0, fh);
+    let x1 = (raw[0] + raw[2]).clamp(0.0, fw);
+    let y1 = (raw[1] + raw[3]).clamp(0.0, fh);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w < 4.0 || h < 4.0 {
+        return None;
+    }
+    Some(Rect::new(x0, y0, w, h).to_whole_pixels())
+}
+
+struct PrefSaverState {
+    pending: Option<ConfigPatch>,
+    shutdown: bool,
+}
+
+/// Serializes preference patches onto a single writer thread and drains any
+/// pending write before the application exits.
+struct PrefSaver {
+    shared: Arc<(Mutex<PrefSaverState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PrefSaver {
+    fn new(path: PathBuf) -> Self {
+        let shared = Arc::new((
+            Mutex::new(PrefSaverState {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let bg = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            let (lock, cvar) = &*bg;
+            loop {
+                let patch = {
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while state.pending.is_none() && !state.shutdown {
+                        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    match state.pending.take() {
+                        Some(patch) => patch,
+                        None => return,
+                    }
+                };
+                let _ = Config::apply_patch_to(&path, &patch);
+            }
+        });
+        Self {
+            shared,
+            worker: Some(worker),
+        }
+    }
+
+    fn queue(&self, patch: ConfigPatch) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut state.pending {
+            Some(existing) => existing.merge(patch),
+            None => state.pending = Some(patch),
+        }
+        cvar.notify_one();
+    }
+}
+
+impl Drop for PrefSaver {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            cvar.notify_one();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 fn tool_to_key(tool: ToolKind) -> &'static str {
@@ -154,6 +230,15 @@ fn tool_to_key(tool: ToolKind) -> &'static str {
         ToolKind::Text => "text",
         ToolKind::Censor => "censor",
     }
+}
+
+fn remembered_tool(config: &Config) -> ToolKind {
+    config
+        .last_tool
+        .as_deref()
+        .and_then(tool_from_key)
+        .filter(|tool| *tool != ToolKind::Select)
+        .unwrap_or(ToolKind::Arrow)
 }
 
 fn tool_from_key(key: &str) -> Option<ToolKind> {
@@ -174,9 +259,11 @@ fn tool_from_key(key: &str) -> Option<ToolKind> {
 
 pub struct LaunchContext {
     pub frame: Arc<RgbaFrame>,
+    pub config: Config,
     pub initial_crop: Option<Rect>,
     pub save_path: Option<PathBuf>,
     pub is_overlay: bool,
+    pub remember_region: bool,
     pub monitor: Option<Monitor>,
     pub record: Option<Format>,
     pub color_picker: bool,
@@ -212,9 +299,16 @@ struct Toast {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExportSuccess {
+    pub message: String,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     KeyPressed(keyboard::Event),
-    EscapeReleased,
+    KeyReleased(keyboard::key::Physical),
+    FocusLost,
     SelectTool(ToolKind),
     SelectColor(ColorRgba),
     SelectStroke(f32),
@@ -257,7 +351,7 @@ pub enum Message {
     CycleRecordQuality,
     CycleRecordFps,
     ExportFinished {
-        result: Result<String, String>,
+        result: Result<ExportSuccess, String>,
         exit_after: bool,
     },
     ToastTick,
@@ -272,6 +366,7 @@ pub struct App {
     display_tiles: Vec<Vec<DisplayTile>>,
     hidden_patches: render::PatchCache,
     is_overlay: bool,
+    remember_region: bool,
     desktop: Option<Rect>,
     snap_map: Arc<SnapMap>,
     snap_enabled: bool,
@@ -286,6 +381,7 @@ pub struct App {
     toast: Option<Toast>,
     update_check: UpdateCheck,
     config: Config,
+    pref_saver: Option<PrefSaver>,
     save_path: Option<PathBuf>,
     record: Option<Format>,
     color_mode: bool,
@@ -293,6 +389,7 @@ pub struct App {
     exporting: Vec<Annotation>,
     exported: Vec<Annotation>,
     asked_to_discard: Vec<Annotation>,
+    asked_to_record: Option<Format>,
     busy_ocr: bool,
     ocr_box: Option<OcrBox>,
     ocr_area: Rect,
@@ -304,7 +401,7 @@ pub struct App {
     hover_box_anim: Option<Rect>,
     last_frame: Option<Instant>,
     bars_hidden: bool,
-    escape_held: bool,
+    held_key: Option<keyboard::key::Physical>,
 }
 
 fn editor_event(
@@ -320,11 +417,10 @@ fn editor_event(
         })
     );
     match event {
-        iced::Event::Keyboard(keyboard::Event::KeyReleased {
-            key: Key::Named(Named::Escape),
-            ..
-        })
-        | iced::Event::Window(window::Event::Unfocused) => Some(Message::EscapeReleased),
+        iced::Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
+            Some(Message::KeyReleased(physical_key))
+        }
+        iced::Event::Window(window::Event::Unfocused) => Some(Message::FocusLost),
         iced::Event::Keyboard(ev @ keyboard::Event::KeyPressed { .. })
             if is_escape || status == iced::event::Status::Ignored =>
         {
@@ -336,21 +432,21 @@ fn editor_event(
 
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
-        Self::new(take_launch_context(), Config::load())
+        Self::new(
+            take_launch_context(),
+            Some(reticle_core::config::config_path()),
+        )
     }
 
-    fn new(ctx: LaunchContext, config: Config) -> (Self, Task<Message>) {
+    fn new(ctx: LaunchContext, prefs_path: Option<PathBuf>) -> (Self, Task<Message>) {
+        let config = ctx.config;
         let active_color = ColorRgba::from_hex(&config.default_color_hex).unwrap_or(ColorRgba::RED);
         let stroke_width = config.default_stroke.clamp(2.0, 12.0);
         let beautify = config.beautify_frame;
         let display_tiles = slice_frame_into_tiles(&ctx.frame);
 
         let initial_tool = if ctx.initial_crop.is_some() {
-            config
-                .last_tool
-                .as_deref()
-                .and_then(tool_from_key)
-                .unwrap_or(ToolKind::Arrow)
+            remembered_tool(&config)
         } else {
             ToolKind::Select
         };
@@ -359,6 +455,7 @@ impl App {
         let toolbar_slide = if ctx.initial_crop.is_some() { 1.0 } else { 0.0 };
         let base_for_detect = Arc::clone(&ctx.frame);
         let desktop = ctx.monitor.map(|monitor| monitor.area);
+        let live = ctx.is_overlay;
         let toast = config.damage_message().map(|text| Toast {
             text,
             is_error: true,
@@ -369,6 +466,7 @@ impl App {
             display_tiles,
             hidden_patches: render::PatchCache::default(),
             is_overlay: ctx.is_overlay,
+            remember_region: ctx.remember_region,
             desktop,
             snap_map: Arc::new(SnapMap::default()),
             snap_enabled: true,
@@ -383,6 +481,7 @@ impl App {
             toast,
             update_check: UpdateCheck::default(),
             config,
+            pref_saver: prefs_path.map(PrefSaver::new),
             save_path: ctx.save_path,
             record: ctx.record,
             color_mode: ctx.color_picker,
@@ -390,6 +489,7 @@ impl App {
             exporting: Vec::new(),
             exported: Vec::new(),
             asked_to_discard: Vec::new(),
+            asked_to_record: None,
             busy_ocr: false,
             ocr_box: None,
             ocr_area: Rect::default(),
@@ -401,14 +501,15 @@ impl App {
             hover_box_anim: None,
             last_frame: None,
             bars_hidden: false,
-            escape_held: false,
+            held_key: None,
         };
         let detect_task = Task::perform(
             async move {
-                let map =
-                    tokio::task::spawn_blocking(move || SnapMap::detect(&base_for_detect, desktop))
-                        .await
-                        .unwrap_or_default();
+                let map = tokio::task::spawn_blocking(move || {
+                    SnapMap::detect(&base_for_detect, desktop, live)
+                })
+                .await
+                .unwrap_or_default();
                 Arc::new(map)
             },
             Message::SnapMapReady,
@@ -504,16 +605,16 @@ impl App {
         }
     }
 
-    fn save_prefs(&self) {
-        let cfg = self.config.clone();
-        std::thread::spawn(move || {
-            let _ = cfg.save();
-        });
+    fn save_pref(&self, patch: ConfigPatch) {
+        if let Some(saver) = &self.pref_saver {
+            saver.queue(patch);
+        }
     }
 
     fn handle_key(&mut self, event: keyboard::Event) -> Task<Message> {
         let keyboard::Event::KeyPressed {
             key,
+            physical_key,
             modifiers,
             repeat,
             ..
@@ -521,20 +622,26 @@ impl App {
         else {
             return Task::none();
         };
-        if matches!(key, Key::Named(Named::Escape))
-            && (std::mem::replace(&mut self.escape_held, true) || repeat)
-        {
+        let latin = key.to_latin(physical_key).map(|ch| ch.to_ascii_lowercase());
+        let can_discard = matches!(key, Key::Named(Named::Escape | Named::Enter))
+            || (modifiers.control() && matches!(latin, Some('r' | 'g')));
+        // The layer-shell backend sends key repeats with `repeat: false`.
+        if can_discard && (self.held_key.replace(physical_key) == Some(physical_key) || repeat) {
             return Task::none();
         }
-        self.handle_key_pressed(key, modifiers)
+        self.handle_key_pressed(key, physical_key, modifiers)
     }
 
-    fn handle_key_pressed(&mut self, key: Key, modifiers: keyboard::Modifiers) -> Task<Message> {
+    fn handle_key_pressed(
+        &mut self,
+        key: Key,
+        physical_key: keyboard::key::Physical,
+        modifiers: keyboard::Modifiers,
+    ) -> Task<Message> {
+        let latin = key.to_latin(physical_key).map(|ch| ch.to_ascii_lowercase());
+
         if self.ocr_box.is_some() {
-            if modifiers.control()
-                && let Key::Character(ref c) = key
-                && c.eq_ignore_ascii_case("c")
-            {
+            if modifiers.control() && latin == Some('c') {
                 return self.update(Message::OcrCopy);
             }
             if matches!(key, Key::Named(Named::Escape)) {
@@ -555,18 +662,18 @@ impl App {
         }
 
         if modifiers.control() {
-            if let Key::Character(ref c) = key {
-                match c.to_ascii_lowercase().as_str() {
-                    "c" => return self.update(Message::CopyAndExit),
-                    "s" => return self.update(Message::SaveImage),
-                    "o" => return self.update(Message::OcrRegion),
-                    "p" => return self.update(Message::PinImage),
-                    "r" if self.can_record() => return self.update(Message::Record(Format::Mp4)),
-                    "g" if self.can_record() => return self.update(Message::Record(Format::Gif)),
-                    "a" => return self.update(Message::SelectFullScreen),
-                    "z" if modifiers.shift() => return self.update(Message::Redo),
-                    "z" => return self.update(Message::Undo),
-                    "y" => return self.update(Message::Redo),
+            if let Some(ch) = latin {
+                match ch {
+                    'c' => return self.update(Message::CopyAndExit),
+                    's' => return self.update(Message::SaveImage),
+                    'o' => return self.update(Message::OcrRegion),
+                    'p' => return self.update(Message::PinImage),
+                    'r' if self.can_record() => return self.update(Message::Record(Format::Mp4)),
+                    'g' if self.can_record() => return self.update(Message::Record(Format::Gif)),
+                    'a' => return self.update(Message::SelectFullScreen),
+                    'z' if modifiers.shift() => return self.update(Message::Redo),
+                    'z' => return self.update(Message::Undo),
+                    'y' => return self.update(Message::Redo),
                     _ => {}
                 }
             }
@@ -588,25 +695,24 @@ impl App {
             Key::Named(Named::ArrowDown) => {
                 self.nudge_crop(0.0, if modifiers.shift() { 10.0 } else { 1.0 })
             }
-            Key::Character(ref c) => match c.to_ascii_lowercase().as_str() {
-                "1" | "v" => self.update(Message::SelectTool(ToolKind::Select)),
-                "2" | "a" => self.update(Message::SelectTool(ToolKind::Arrow)),
-                "3" => self.update(Message::SelectTool(ToolKind::Rect)),
-                "r" if modifiers.shift() => self.update(Message::RepeatLastRegion),
-                "r" => self.update(Message::SelectTool(ToolKind::Rect)),
-                "4" | "h" => self.update(Message::SelectTool(ToolKind::Highlight)),
-                "5" | "p" => self.update(Message::SelectTool(ToolKind::Pixelate)),
-                "6" | "b" => self.update(Message::SelectTool(ToolKind::Blur)),
-                "7" | "n" => self.update(Message::SelectTool(ToolKind::Callout)),
-                "8" | "f" => self.update(Message::SelectTool(ToolKind::Freehand)),
-                "9" | "t" => self.update(Message::SelectTool(ToolKind::Text)),
-                "0" | "c" => self.update(Message::SelectTool(ToolKind::Censor)),
-                "g" => self.update(Message::ToggleBeautify),
-                "o" => self.update(Message::OcrRegion),
-                "s" => self.update(Message::ToggleSnap),
+            _ => match latin {
+                Some('1' | 'v') => self.update(Message::SelectTool(ToolKind::Select)),
+                Some('2' | 'a') => self.update(Message::SelectTool(ToolKind::Arrow)),
+                Some('3') => self.update(Message::SelectTool(ToolKind::Rect)),
+                Some('r') if modifiers.shift() => self.update(Message::RepeatLastRegion),
+                Some('r') => self.update(Message::SelectTool(ToolKind::Rect)),
+                Some('4' | 'h') => self.update(Message::SelectTool(ToolKind::Highlight)),
+                Some('5' | 'p') => self.update(Message::SelectTool(ToolKind::Pixelate)),
+                Some('6' | 'b') => self.update(Message::SelectTool(ToolKind::Blur)),
+                Some('7' | 'n') => self.update(Message::SelectTool(ToolKind::Callout)),
+                Some('8' | 'f') => self.update(Message::SelectTool(ToolKind::Freehand)),
+                Some('9' | 't') => self.update(Message::SelectTool(ToolKind::Text)),
+                Some('0' | 'c') => self.update(Message::SelectTool(ToolKind::Censor)),
+                Some('g') => self.update(Message::ToggleBeautify),
+                Some('o') => self.update(Message::OcrRegion),
+                Some('s') => self.update(Message::ToggleSnap),
                 _ => Task::none(),
             },
-            _ => Task::none(),
         }
     }
 
@@ -627,15 +733,23 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::KeyPressed(ev) => self.handle_key(ev),
-            Message::EscapeReleased => {
-                self.escape_held = false;
+            Message::KeyReleased(key) => {
+                self.held_key.take_if(|held| *held == key);
+                Task::none()
+            }
+            Message::FocusLost => {
+                self.held_key = None;
                 Task::none()
             }
             Message::SelectTool(tool) => {
                 self.active_tool = tool;
-                self.config.last_tool = Some(tool_to_key(tool).to_owned());
-                self.save_prefs();
                 if tool != ToolKind::Select {
+                    let key = tool_to_key(tool).to_owned();
+                    self.config.last_tool = Some(key.clone());
+                    self.save_pref(ConfigPatch {
+                        last_tool: Some(key),
+                        ..ConfigPatch::default()
+                    });
                     self.selected_annotation = None;
                 }
                 if tool != ToolKind::Text {
@@ -645,32 +759,34 @@ impl App {
             }
             Message::SelectColor(color) => {
                 self.active_color = color;
-                self.config.default_color_hex = color.to_hex();
-                self.save_prefs();
+                let hex = color.to_hex();
+                self.config.default_color_hex.clone_from(&hex);
+                self.save_pref(ConfigPatch {
+                    default_color_hex: Some(hex),
+                    ..ConfigPatch::default()
+                });
                 Task::none()
             }
             Message::SelectStroke(width) => {
                 self.stroke_width = width;
                 self.config.default_stroke = width;
-                self.save_prefs();
+                self.save_pref(ConfigPatch {
+                    default_stroke: Some(width),
+                    ..ConfigPatch::default()
+                });
                 Task::none()
             }
             Message::ToggleBeautify => {
                 self.beautify = !self.beautify;
                 self.config.beautify_frame = self.beautify;
-                self.save_prefs();
+                self.save_pref(ConfigPatch {
+                    beautify_frame: Some(self.beautify),
+                    ..ConfigPatch::default()
+                });
                 Task::none()
             }
             Message::SetCrop(crop) => self.on_set_crop(crop),
-            Message::SelectFullScreen => {
-                self.doc.crop = Some(self.base_frame.full_rect());
-                self.hover_box_target = None;
-                self.hover_box_anim = None;
-                if self.active_tool == ToolKind::Select {
-                    self.active_tool = ToolKind::Arrow;
-                }
-                Task::none()
-            }
+            Message::SelectFullScreen => self.on_set_crop(Some(self.base_frame.full_rect())),
             Message::AddAnnotation(kind) => self.on_add_annotation(kind),
             Message::TranslateAnnotation { id, dx, dy } => self.on_translate_annotation(id, dx, dy),
             Message::HideBars => {
@@ -750,14 +866,16 @@ impl App {
                 Task::none()
             }
             Message::RepeatLastRegion => {
-                if let Some(crop) = self
-                    .config
-                    .last_region
-                    .and_then(|r| clamp_region(r, self.base_frame.width, self.base_frame.height))
+                let Some(saved) = self.config.last_region else {
+                    self.set_toast("No previous region saved", false);
+                    return Task::none();
+                };
+                if let Some(crop) =
+                    clamp_region(saved, self.base_frame.width, self.base_frame.height)
                 {
                     return self.on_set_crop(Some(crop));
                 }
-                self.set_toast("No previous region saved", false);
+                self.set_toast("Saved region is outside this screen", false);
                 Task::none()
             }
             Message::SnapMapReady(map) => {
@@ -825,32 +943,27 @@ impl App {
             }
             Message::CopyAndExit => self.on_copy_and_exit(),
             Message::SaveImage => self.on_save_image(),
-            Message::Record(format) => {
-                match spawn_recorder(
-                    self.effective_crop(),
-                    self.desktop,
-                    &self.base_frame,
-                    format,
-                ) {
-                    Ok(()) => iced::exit(),
-                    Err(err) => {
-                        self.set_toast(err, true);
-                        Task::none()
-                    }
-                }
-            }
+            Message::Record(format) => self.on_record(format),
             Message::CycleRecordQuality => {
-                self.config.record_quality = self.config.record_quality.next();
-                self.save_prefs();
+                let quality = self.config.record_quality.next();
+                self.config.record_quality = quality;
+                self.save_pref(ConfigPatch {
+                    record_quality: Some(quality),
+                    ..ConfigPatch::default()
+                });
                 Task::none()
             }
             Message::CycleRecordFps => {
-                self.config.record_fps = match self.config.record_fps {
+                let fps = match self.config.record_fps {
                     30 => 60,
                     60 => 120,
                     _ => 30,
                 };
-                self.save_prefs();
+                self.config.record_fps = fps;
+                self.save_pref(ConfigPatch {
+                    record_fps: Some(fps),
+                    ..ConfigPatch::default()
+                });
                 Task::none()
             }
             Message::ExportFinished { result, exit_after } => {

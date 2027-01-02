@@ -1,5 +1,5 @@
 use super::*;
-use iced::keyboard::{self, Key};
+use iced::keyboard;
 
 impl ReticleCanvas<'_> {
     pub(super) fn track_modifiers(
@@ -47,13 +47,16 @@ impl ReticleCanvas<'_> {
     ) -> Option<canvas::Action<Message>> {
         // Copy hovered pixel hex directly from local canvas state on `X`.
         if let Event::Keyboard(keyboard::Event::KeyPressed {
-            key: Key::Character(c),
+            key,
+            physical_key,
             modifiers,
             ..
         }) = event
             && self.pending_text_pos.is_none()
             && modifiers.is_empty()
-            && c.eq_ignore_ascii_case("x")
+            && key
+                .to_latin(*physical_key)
+                .is_some_and(|ch| ch.eq_ignore_ascii_case(&'x'))
             && let Some(hover) = state.last_hover_img
         {
             let px = (hover.x.floor() as u32).min(self.base_frame.width.saturating_sub(1));
@@ -143,11 +146,7 @@ impl ReticleCanvas<'_> {
                     ..
                 } => {
                     if state.shift_down {
-                        *current = clamp_point(
-                            constrain_square(*start, img_pt),
-                            self.base_frame.width,
-                            self.base_frame.height,
-                        );
+                        *current = constrain_square_in(*start, img_pt, self.base_frame.full_rect());
                         *snap_guides = (None, None);
                     } else if snap_active && start.distance_to(img_pt) >= 5.0 {
                         let sx = self.snap_map.snap_x(img_pt.x, snap_thresh);
@@ -160,18 +159,17 @@ impl ReticleCanvas<'_> {
                     }
                 }
                 DragState::DrawingShape { start, current } => {
-                    let raw = if state.shift_down {
+                    *current = if state.shift_down {
                         match self.active_tool {
-                            ToolKind::Rect => constrain_square(*start, img_pt),
+                            ToolKind::Rect => constrain_square_in(*start, img_pt, area),
                             ToolKind::Arrow | ToolKind::Highlight => {
-                                constrain_angle_45(*start, img_pt)
+                                constrain_angle_45_in(*start, img_pt, area)
                             }
-                            _ => img_pt,
+                            _ => clamp_into(img_pt, area),
                         }
                     } else {
-                        img_pt
+                        clamp_into(img_pt, area)
                     };
-                    *current = clamp_into(raw, area);
                 }
                 DragState::ResizingCrop {
                     handle,

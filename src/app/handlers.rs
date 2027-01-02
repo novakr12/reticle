@@ -13,7 +13,8 @@ impl App {
             self.toolbar_slide = 0.0;
         }
         if first_crop && self.active_tool == ToolKind::Select {
-            self.active_tool = ToolKind::Arrow;
+            self.active_tool = remembered_tool(&self.config);
+            (self.tool_pill_x, self.tool_pill_w) = tool_slot_geometry(self.active_tool);
         }
         Task::none()
     }
@@ -123,8 +124,15 @@ impl App {
     }
 
     fn remember_region(&mut self, crop: Rect) {
-        self.config.last_region = Some([crop.x, crop.y, crop.w, crop.h]);
-        self.save_prefs();
+        if !self.remember_region {
+            return;
+        }
+        let region = [crop.x, crop.y, crop.w, crop.h];
+        self.config.last_region = Some(region);
+        self.save_pref(ConfigPatch {
+            last_region: Some(region),
+            ..ConfigPatch::default()
+        });
     }
 
     pub(super) fn on_ocr_region(&mut self) -> Task<Message> {
@@ -200,7 +208,10 @@ impl App {
                     let rendered = render::render_export(&base, crop, &anns, style);
                     let png = output::encode_png(&rendered)?;
                     output::copy_png_to_clipboard(&png, &rendered)?;
-                    Ok::<String, std::io::Error>("Copied to clipboard".to_string())
+                    Ok::<ExportSuccess, std::io::Error>(ExportSuccess {
+                        message: "Copied to clipboard".to_string(),
+                        warning: None,
+                    })
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -222,6 +233,7 @@ impl App {
         let anns = self.doc.annotations.clone();
         self.exporting.clone_from(&anns);
         self.asked_to_discard.clear();
+        self.asked_to_record = None;
         let style = self.export_style();
         let dir = self.config.effective_save_dir();
         let explicit = self.save_path.clone();
@@ -233,8 +245,13 @@ impl App {
                     let rendered = render::render_export(&base, crop, &anns, style);
                     let png = output::encode_png(&rendered)?;
                     let saved = output::save_png(&png, &dir, explicit.as_deref())?;
-                    output::run_after_save(&after_save, &saved)?;
-                    Ok::<String, std::io::Error>(format!("Saved {}", saved.display()))
+                    let warning = output::run_after_save(&after_save, &saved)
+                        .err()
+                        .map(|e| e.to_string());
+                    Ok::<ExportSuccess, std::io::Error>(ExportSuccess {
+                        message: format!("Saved {}", saved.display()),
+                        warning,
+                    })
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -246,23 +263,62 @@ impl App {
 
     pub(super) fn on_export_finished(
         &mut self,
-        result: Result<String, String>,
+        result: Result<ExportSuccess, String>,
         exit_after: bool,
     ) -> Task<Message> {
         self.busy_export = false;
         match result {
-            Ok(msg) => {
+            Ok(done) => {
                 self.exported = std::mem::take(&mut self.exporting);
-                if exit_after {
+                if let Some(warn) = done.warning {
+                    // `notify` shows nothing on Windows, so the editor stays open to show it there.
+                    if exit_after && !cfg!(windows) {
+                        eprintln!("{warn}");
+                        crate::notify("Reticle", &warn);
+                        return iced::exit();
+                    }
+                    self.set_toast(warn, true);
+                } else if exit_after {
                     return iced::exit();
+                } else {
+                    self.set_toast(done.message, false);
                 }
-                self.set_toast(msg, false);
             }
             Err(err) => {
                 self.set_toast(err, true);
             }
         }
         Task::none()
+    }
+
+    pub(super) fn on_record(&mut self, format: Format) -> Task<Message> {
+        let _ = self.on_commit_text_input();
+        let confirmed =
+            self.toast.as_ref().is_some_and(|t| {
+                t.text == RECORD_DISCARD_QUESTION && Instant::now() < t.expires_at
+            }) && self.asked_to_record == Some(format)
+                && self.doc.annotations == self.asked_to_discard;
+        let has_unsaved = !self.doc.annotations.is_empty() && self.doc.annotations != self.exported;
+        if has_unsaved && !confirmed {
+            self.asked_to_discard.clone_from(&self.doc.annotations);
+            self.asked_to_record = Some(format);
+            self.bars_hidden = false;
+            self.set_toast(RECORD_DISCARD_QUESTION, true);
+            return Task::none();
+        }
+        self.asked_to_record = None;
+        match spawn_recorder(
+            self.effective_crop(),
+            self.desktop,
+            &self.base_frame,
+            format,
+        ) {
+            Ok(()) => iced::exit(),
+            Err(err) => {
+                self.set_toast(err, true);
+                Task::none()
+            }
+        }
     }
 
     pub(super) fn on_cancel(&mut self) -> Task<Message> {
@@ -277,6 +333,7 @@ impl App {
             return iced::exit();
         }
         self.asked_to_discard.clone_from(annotations);
+        self.asked_to_record = None;
         self.bars_hidden = false;
         self.set_toast(DISCARD_QUESTION, true);
         Task::none()

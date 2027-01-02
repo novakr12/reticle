@@ -172,6 +172,13 @@ fn notify(title: &str, body: &str) {
     let _ = (title, body);
 }
 
+fn warn(message: &str) {
+    eprintln!("{message}");
+    notify("Reticle", message);
+    #[cfg(windows)]
+    reticle_core::show_error_box(message);
+}
+
 fn fail(message: &str) -> ! {
     eprintln!("{message}");
     notify("Screenshot failed", message);
@@ -306,20 +313,26 @@ fn main() {
             match output::save_png(&png, &cfg.effective_save_dir(), opts.save_path.as_deref()) {
                 Ok(path) => {
                     println!("{}", path.display());
-                    if let Err(err) = output::run_after_save(&cfg.after_save, &path) {
-                        fail(&format!("{err}"));
-                    }
-                    saved = Some(path);
+                    saved = Some((path, cfg.after_save));
                 }
                 Err(err) => fail(&format!("save failed: {err}")),
             }
         }
-        if opts.copy
-            && let Err(err) = output::copy_png_to_clipboard(&png, &frame)
+        let copied = if opts.copy {
+            output::copy_png_to_clipboard(&png, &frame)
+        } else {
+            Ok(())
+        };
+        // After copying, because the warning box on Windows waits for a click.
+        if let Some((path, after_save)) = &saved
+            && let Err(err) = output::run_after_save(after_save, path)
         {
+            warn(&err.to_string());
+        }
+        if let Err(err) = copied {
             fail(&format!("clipboard copy failed: {err}"));
         }
-        let body = saved.as_ref().map(|path| path.display().to_string());
+        let body = saved.as_ref().map(|(path, _)| path.display().to_string());
         let title = match (&body, opts.copy) {
             (Some(_), true) => "Screenshot saved and copied",
             (Some(_), false) => "Screenshot saved",
@@ -329,11 +342,12 @@ fn main() {
         return;
     }
 
+    let config = Config::load();
     let fullscreen = opts.input_file.is_none();
     let initial_crop = if opts.full || opts.input_file.is_some() {
         Some(frame.full_rect())
     } else if opts.repeat {
-        Config::load()
+        config
             .last_region
             .and_then(|r| app::clamp_region(r, frame.width, frame.height))
     } else {
@@ -344,9 +358,11 @@ fn main() {
 
     app::store_launch_context(LaunchContext {
         frame: Arc::new(frame),
+        config,
         initial_crop,
         save_path: opts.save_path,
         is_overlay: fullscreen,
+        remember_region: fullscreen && !opts.full,
         monitor,
         record: opts.record.then_some(format),
         color_picker: opts.color,

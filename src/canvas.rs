@@ -223,7 +223,7 @@ pub struct ReticleCanvas<'a> {
 
 impl ReticleCanvas<'_> {
     fn bar_obstacles(&self, bounds: Size) -> Vec<Rectangle> {
-        if self.bars_hidden {
+        if self.bars_hidden || self.color_mode {
             Vec::new()
         } else if let Some(crop) = self.doc.crop {
             bars::place(bounds, on_screen(bounds, self.base_frame, crop))
@@ -700,10 +700,6 @@ fn hit_test_handle(tf: ViewportTransform, crop: Rect, cursor: IcedPoint) -> Opti
     None
 }
 
-fn clamp_point(p: Point, max_w: u32, max_h: u32) -> Point {
-    Point::new(p.x.clamp(0.0, max_w as f32), p.y.clamp(0.0, max_h as f32))
-}
-
 fn clamp_into(p: Point, area: Rect) -> Point {
     Point::new(
         p.x.clamp(area.x, area.right()),
@@ -711,6 +707,7 @@ fn clamp_into(p: Point, area: Rect) -> Point {
     )
 }
 
+#[cfg(test)]
 fn constrain_square(start: Point, current: Point) -> Point {
     let dx = current.x - start.x;
     let dy = current.y - start.y;
@@ -720,6 +717,28 @@ fn constrain_square(start: Point, current: Point) -> Point {
     Point::new(start.x + side * sx, start.y + side * sy)
 }
 
+fn constrain_square_in(start: Point, current: Point, area: Rect) -> Point {
+    let dx = current.x - start.x;
+    let dy = current.y - start.y;
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    let room_x = if sx < 0.0 {
+        start.x - area.x
+    } else {
+        area.right() - start.x
+    }
+    .max(0.0);
+    let room_y = if sy < 0.0 {
+        start.y - area.y
+    } else {
+        area.bottom() - start.y
+    }
+    .max(0.0);
+    let side = dx.abs().max(dy.abs()).min(room_x).min(room_y);
+    clamp_into(Point::new(start.x + side * sx, start.y + side * sy), area)
+}
+
+#[cfg(test)]
 fn constrain_angle_45(start: Point, current: Point) -> Point {
     let dx = current.x - start.x;
     let dy = current.y - start.y;
@@ -730,4 +749,29 @@ fn constrain_angle_45(start: Point, current: Point) -> Point {
     let step = std::f32::consts::FRAC_PI_4;
     let snapped = (dy.atan2(dx) / step).round() * step;
     Point::new(start.x + len * snapped.cos(), start.y + len * snapped.sin())
+}
+
+fn constrain_angle_45_in(start: Point, current: Point, area: Rect) -> Point {
+    let dx = current.x - start.x;
+    let dy = current.y - start.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-4 {
+        return clamp_into(current, area);
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (dy.atan2(dx) / step).round() * step;
+    let (sin, cos) = snapped.sin_cos();
+    let mut max_len = len;
+    if cos.abs() > 1e-5 {
+        let bound_x = if cos > 0.0 { area.right() } else { area.x };
+        max_len = max_len.min(((bound_x - start.x) / cos).max(0.0));
+    }
+    if sin.abs() > 1e-5 {
+        let bound_y = if sin > 0.0 { area.bottom() } else { area.y };
+        max_len = max_len.min(((bound_y - start.y) / sin).max(0.0));
+    }
+    clamp_into(
+        Point::new(start.x + max_len * cos, start.y + max_len * sin),
+        area,
+    )
 }
