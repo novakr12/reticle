@@ -63,7 +63,8 @@
 
             postFixup = ''
               wrapProgram "$out/bin/reticle" \
-                --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"
+                --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
+                --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.wl-clipboard ]}"
             '';
 
             meta = with pkgs.lib; {
