@@ -24,6 +24,13 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.19" date="2027-01-02">
+      <description>
+        <ul>
+          <li>Bug fixes and reliability improvements for region detection, OCR, screen recording, annotations, and HiDPI pins.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.18" date="2026-12-30">
       <description>
         <ul>

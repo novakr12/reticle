@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           reticle
-Version:        0.1.18
+Version:        0.1.19
 Release:        1%{?dist}
 Summary:        Fast screenshot, annotation, OCR, and pinned preview tool
 
@@ -88,6 +88,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Reticle.svg
 
 %changelog
+* Sat Jan 02 2027 novakr12 <novakr12@users.noreply.github.com> - 0.1.19-1
+- Bug fixes and reliability improvements for region detection, OCR, screen recording, annotations, and HiDPI pins
+
 * Wed Dec 30 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.18-1
 - Keep the resolution badge outside the selection and auto-hide it on hover when inside
 
