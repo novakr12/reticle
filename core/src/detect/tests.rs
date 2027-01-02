@@ -3,7 +3,7 @@ use crate::ColorRgba;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use super::os::{FrameMap, hyprland_boxes};
+use super::os::{FrameMap, hyprland_boxes, sway_boxes};
 
 fn draw_bordered_rect(
     frame: &mut RgbaFrame,
@@ -440,15 +440,15 @@ fn hyprland_boxes_skip_windows_on_hidden_workspaces() {
         client("special", -98, 300, false, 0),
         client("pinned", 3, 400, true, 0),
     ]);
-    assert_eq!(first, vec!["shown", "special", "pinned"]);
+    assert_eq!(first, vec!["pinned", "special", "shown"]);
 
     let second = names(&[
         client("behind", 1, 0, false, 0),
         client("movie", 1, 0, false, 2),
-        client("maximized", -98, 0, false, 1),
-        client("beside", -98, 100, false, 0),
+        client("maximized", -98, 200, false, 1),
+        client("beside", -98, 300, false, 0),
     ]);
-    assert_eq!(second, vec!["movie", "maximized", "beside"]);
+    assert_eq!(second, vec!["maximized", "movie", "beside"]);
 }
 
 #[test]
@@ -593,6 +593,71 @@ fn noisy_frame(width: u32, height: u32, seed: u64) -> RgbaFrame {
     frame
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn windows_fully_behind_another_one_are_not_offered() {
+    let map = FrameMap::new(None, 1000, 800);
+    let names = |boxes: Vec<DetectedBox>| -> Vec<String> {
+        boxes.into_iter().map(|b| b.label.unwrap()).collect()
+    };
+
+    let node = |name: &str, [x, y, width, height]: [i32; 4]| {
+        serde_json::json!({
+            "type": "con",
+            "name": name,
+            "visible": true,
+            "rect": {"x": x, "y": y, "width": width, "height": height},
+        })
+    };
+    let workspace = |tiled, floating| serde_json::json!({"type": "workspace", "nodes": tiled, "floating_nodes": floating});
+    let tree = serde_json::json!({"type": "root", "nodes": [
+        workspace(
+            vec![node("tile", [0, 0, 500, 800])],
+            vec![
+                node("hidden", [100, 100, 100, 100]),
+                node("front", [50, 50, 300, 300]),
+                node("on top", [60, 60, 100, 100]),
+                node("over the next screen", [450, 400, 200, 200]),
+            ],
+        ),
+        workspace(vec![node("next screen", [500, 0, 500, 800])], vec![]),
+    ]});
+    assert_eq!(
+        names(sway_boxes(&tree, &map)),
+        vec![
+            "over the next screen",
+            "on top",
+            "front",
+            "next screen",
+            "tile"
+        ]
+    );
+
+    let monitors = [serde_json::json!({"activeWorkspace": {"id": 1}})];
+    let client = |title: &str, [x, y, w, h]: [i32; 4], floating: bool, fullscreen: i32| {
+        serde_json::json!({
+            "title": title,
+            "mapped": true,
+            "at": [x, y],
+            "size": [w, h],
+            "workspace": {"id": 1},
+            "floating": floating,
+            "fullscreen": fullscreen,
+        })
+    };
+    let clients = [
+        client("dialog", [300, 300, 200, 200], true, 0),
+        client("maximized", [0, 0, 1000, 800], false, 1),
+        client("covered tile", [0, 0, 500, 800], false, 0),
+        client("covered float", [620, 120, 100, 100], true, 0),
+        client("float", [600, 100, 300, 300], true, 0),
+    ];
+    assert_eq!(
+        names(hyprland_boxes(&clients, &monitors, &map)),
+        vec!["float", "dialog", "maximized"]
+    );
+}
+
 /// Full detection pipeline without probing the real display server: a synthetic
 /// (never degenerate) desktop keeps the OS-window scaler finite for 0x0 frames.
 fn detect_map(frame: &RgbaFrame) -> SnapMap {
@@ -602,7 +667,7 @@ fn detect_map(frame: &RgbaFrame) -> SnapMap {
         frame.width.max(1) as f32,
         frame.height.max(1) as f32,
     );
-    SnapMap::detect(frame, Some(desktop))
+    SnapMap::detect(frame, Some(desktop), true)
 }
 
 fn assert_boxes_sane(frame: &RgbaFrame, boxes: &[DetectedBox], what: &str) {

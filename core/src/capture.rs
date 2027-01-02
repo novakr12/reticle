@@ -4,7 +4,11 @@ use std::path::Path;
 
 /// Load an existing image file (PNG, JPEG, WebP) into an `RgbaFrame`.
 pub fn load_image_file(path: &Path) -> io::Result<RgbaFrame> {
-    let img = image::open(path).map_err(io::Error::other)?.to_rgba8();
+    let img = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()
+        .map_err(io::Error::other)?
+        .to_rgba8();
     let (width, height) = img.dimensions();
     Ok(RgbaFrame {
         width,
@@ -77,7 +81,7 @@ pub fn capture_screen() -> io::Result<RgbaFrame> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::monitor_pixels;
+pub(crate) use linux::{OutputGeometry, monitor_pixels, output_geometries};
 #[cfg(target_os = "linux")]
 pub use linux::{logical_desktop_bounds, monitor_at};
 
@@ -567,6 +571,47 @@ mod linux {
         })
     }
 
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) struct OutputGeometry {
+        pub name: String,
+        pub logical: crate::Rect,
+        pub pixels: (u32, u32),
+    }
+
+    pub(crate) fn output_geometries() -> Vec<OutputGeometry> {
+        let Ok((_queue, state)) = connect_outputs() else {
+            return Vec::new();
+        };
+        state
+            .outputs
+            .into_iter()
+            .filter(|o| o.logical_w > 0 && o.logical_h > 0)
+            .map(|o| {
+                let logical = crate::Rect::new(
+                    o.logical_x as f32,
+                    o.logical_y as f32,
+                    o.logical_w as f32,
+                    o.logical_h as f32,
+                );
+                let pixels = if o.mode.0 > 0 && o.mode.1 > 0 {
+                    let (mw, mh) = (o.mode.0 as u32, o.mode.1 as u32);
+                    if (mw > mh) == (logical.w > logical.h) {
+                        (mw, mh)
+                    } else {
+                        (mh, mw)
+                    }
+                } else {
+                    (o.logical_w as u32, o.logical_h as u32)
+                };
+                OutputGeometry {
+                    name: o.name,
+                    logical,
+                    pixels,
+                }
+            })
+            .collect()
+    }
+
     pub fn monitor_pixels(area: crate::Rect) -> (u32, u32) {
         let mode = connect_outputs().ok().and_then(|(_queue, state)| {
             let monitor = state.outputs.into_iter().find(|o| {
@@ -1043,6 +1088,25 @@ mod win {
                 height: vh as u32,
                 pixels: bgra,
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ColorRgba;
+
+    #[test]
+    fn pictures_open_whatever_their_extension_says() {
+        let red = RgbaFrame::new_filled(20, 10, ColorRgba::rgb(255, 0, 0));
+        let png = crate::output::encode_png(&red).expect("encode png");
+        for name in ["mislabelled.jpg", "no-extension"] {
+            let path = std::env::temp_dir().join(format!("reticle-{}-{name}", std::process::id()));
+            std::fs::write(&path, &png).expect("write picture");
+            let loaded = load_image_file(&path);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(loaded.expect(name).pixels, red.pixels);
         }
     }
 }

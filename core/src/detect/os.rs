@@ -1,4 +1,6 @@
 use super::{BoxSource, DetectedBox};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use crate::Point;
 use crate::Rect;
 
 pub(super) fn clip_rect_to_frame(x: f32, y: f32, w: f32, h: f32, fw: u32, fh: u32) -> Option<Rect> {
@@ -12,6 +14,31 @@ pub(super) fn clip_rect_to_frame(x: f32, y: f32, w: f32, h: f32, fw: u32, fh: u3
         return None;
     }
     Some(Rect::new(x0, y0, cw, ch))
+}
+
+/// Whether `rect` lies fully inside one of the windows in front of it.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn is_covered(rect: Rect, mut in_front: impl Iterator<Item = Rect>) -> bool {
+    in_front.any(|front| {
+        // Scaling to frame pixels can move equal edges apart by a rounding error.
+        let front = front.expand(0.5);
+        front.contains(Point::new(rect.x, rect.y))
+            && front.contains(Point::new(rect.right(), rect.bottom()))
+    })
+}
+
+/// Sort windows by layer, later ones in a layer being higher, and keep those not fully
+/// covered, frontmost first.
+#[cfg(target_os = "linux")]
+fn uncovered_boxes<L: Ord>(mut windows: Vec<(L, DetectedBox)>) -> Vec<DetectedBox> {
+    windows.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut kept: Vec<DetectedBox> = Vec::new();
+    for (_, window) in windows.into_iter().rev() {
+        if !is_covered(window.rect, kept.iter().map(|b| b.rect)) {
+            kept.push(window);
+        }
+    }
+    kept
 }
 
 #[cfg(target_os = "linux")]
@@ -137,9 +164,7 @@ pub(super) fn detect_os_windows(
         && out.status.success()
         && let Ok(root) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
     {
-        let mut boxes = Vec::new();
-        collect_sway_nodes(&root, &map, &mut boxes);
-        return boxes;
+        return sway_boxes(&root, &map);
     }
 
     Vec::new()
@@ -183,7 +208,7 @@ pub(super) fn hyprland_boxes(
         .map(|w| workspace_id(w, "workspace"))
         .collect();
 
-    clients
+    let windows = clients
         .iter()
         .filter(|w| is_shown(w))
         .filter(|w| is_fullscreen(w) || !covered.contains(&workspace_id(w, "workspace")))
@@ -197,18 +222,37 @@ pub(super) fn hyprland_boxes(
             let label = ["title", "class"]
                 .iter()
                 .find_map(|key| w[*key].as_str().and_then(truncate_label));
-            Some(DetectedBox {
+            let layer = (
+                w["pinned"].as_bool() == Some(true),
+                w["floating"].as_bool() == Some(true),
+                w["fullscreen"].as_i64().is_some_and(|mode| mode != 0),
+            );
+            let found = DetectedBox {
                 rect,
                 label,
                 source: BoxSource::Window,
                 fitted: false,
-            })
+            };
+            Some((layer, found))
         })
-        .collect()
+        .collect();
+    uncovered_boxes(windows)
 }
 
 #[cfg(target_os = "linux")]
-fn collect_sway_nodes(node: &serde_json::Value, map: &FrameMap, out: &mut Vec<DetectedBox>) {
+pub(super) fn sway_boxes(root: &serde_json::Value, map: &FrameMap) -> Vec<DetectedBox> {
+    let mut windows = Vec::new();
+    collect_sway_nodes(root, false, map, &mut windows);
+    uncovered_boxes(windows)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_sway_nodes(
+    node: &serde_json::Value,
+    floating: bool,
+    map: &FrameMap,
+    out: &mut Vec<(bool, DetectedBox)>,
+) {
     let is_visible = node
         .get("visible")
         .and_then(|v| v.as_bool())
@@ -245,18 +289,19 @@ fn collect_sway_nodes(node: &serde_json::Value, map: &FrameMap, out: &mut Vec<De
                     .and_then(|v| v.as_str())
                     .and_then(truncate_label)
             });
-        out.push(DetectedBox {
+        let found = DetectedBox {
             rect,
             label,
             source: BoxSource::Window,
             fitted: false,
-        });
+        };
+        out.push((floating, found));
     }
 
     for key in ["nodes", "floating_nodes"] {
         if let Some(children) = node.get(key).and_then(|v| v.as_array()) {
             for child in children {
-                collect_sway_nodes(child, map, out);
+                collect_sway_nodes(child, floating || key == "floating_nodes", map, out);
             }
         }
     }
@@ -268,12 +313,14 @@ pub(super) fn detect_os_windows(
     frame_w: u32,
     frame_h: u32,
 ) -> Vec<DetectedBox> {
-    use crate::Point;
     use ::windows::Win32::Foundation::{HWND, LPARAM, RECT};
-    use ::windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use ::windows::Win32::Graphics::Dwm::{
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    };
     use ::windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        EnumWindows, GWL_EXSTYLE, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
     use ::windows::core::BOOL;
 
@@ -282,11 +329,26 @@ pub(super) fn detect_os_windows(
         frame_w: u32,
         frame_h: u32,
         out: Vec<DetectedBox>,
+        opaque: Vec<Rect>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            // Windows on other virtual desktops and suspended Store apps still count as visible.
+            let mut cloaked = 0u32;
+            let asked = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            );
+            // Reticle's own window opens after the capture and covers everything in it.
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&raw mut owner));
+            if (asked.is_ok() && cloaked != 0) || owner == std::process::id() {
                 return BOOL(1);
             }
             let mut r = RECT::default();
@@ -302,7 +364,14 @@ pub(super) fn detect_os_windows(
                 let h = (r.bottom - r.top) as f32;
                 let x = r.left as f32 - ctx.origin.x;
                 let y = r.top as f32 - ctx.origin.y;
-                if let Some(rect) = clip_rect_to_frame(x, y, w, h, ctx.frame_w, ctx.frame_h) {
+                if let Some(rect) = clip_rect_to_frame(x, y, w, h, ctx.frame_w, ctx.frame_h)
+                    && !is_covered(rect, ctx.opaque.iter().copied())
+                {
+                    // Full-screen overlays of other apps are see-through and hide nothing.
+                    let see_through = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0;
+                    if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & see_through == 0 {
+                        ctx.opaque.push(rect);
+                    }
                     ctx.out.push(DetectedBox {
                         rect,
                         label: None,
@@ -329,6 +398,7 @@ pub(super) fn detect_os_windows(
         frame_w,
         frame_h,
         out: Vec::new(),
+        opaque: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));

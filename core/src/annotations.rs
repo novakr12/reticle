@@ -325,9 +325,17 @@ impl Document {
     }
 
     pub fn hit_test_topmost(&self, p: Point, tolerance: f32) -> Option<u64> {
+        // Shapes are painted above every privacy filter, whatever the creation order.
         self.annotations
             .iter()
             .rev()
+            .filter(|a| !a.kind.hides_pixels())
+            .chain(
+                self.annotations
+                    .iter()
+                    .rev()
+                    .filter(|a| a.kind.hides_pixels()),
+            )
             .find(|a| a.hit_test(p, tolerance))
             .map(|a| a.id)
     }
@@ -443,6 +451,21 @@ mod tests {
         assert!(doc.annotations.is_empty());
         assert!(doc.undo());
         assert_eq!(doc.annotations.len(), 2);
+    }
+
+    #[test]
+    fn shapes_are_hit_before_the_filters_painted_under_them() {
+        let mut doc = Document::new(None);
+        let center = Point::new(50.0, 50.0);
+        let callout = AnnotationKind::Callout { center, number: 1 };
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let callout = doc.push_annotation(ColorRgba::RED, 4.0, callout);
+        let censor = doc.push_annotation(ColorRgba::RED, 4.0, AnnotationKind::Censor { rect });
+        assert_eq!(doc.hit_test_topmost(center, 4.0), Some(callout));
+        assert_eq!(
+            doc.hit_test_topmost(Point::new(150.0, 50.0), 4.0),
+            Some(censor)
+        );
     }
 
     #[test]

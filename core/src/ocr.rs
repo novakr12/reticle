@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 const OCR_BORDER_PX: u32 = 16;
 
 /// Preprocess an RGBA crop into a 1-byte-per-pixel grayscale buffer tuned for Tesseract LSTM:
-/// - RGB → luma conversion
+/// - RGB → luma conversion, with transparency filled to contrast with what is visible
 /// - Auto-invert dark-mode regions so white-on-dark UI text becomes black-on-white
 /// - 2× bilinear upscale for small captures (improves tiny UI font accuracy)
 /// - 16px white quiet border so edge-touching glyphs are preserved
@@ -18,9 +18,18 @@ pub fn preprocess_for_ocr(frame: &RgbaFrame) -> (Vec<u8>, u32, u32) {
     let mut sum: u64 = 0;
 
     let (chunks, _) = frame.pixels.as_chunks::<4>();
+    let luma_of = |px: &[u8; 4]| {
+        (u32::from(px[0]) * 77 + u32::from(px[1]) * 150 + u32::from(px[2]) * 29) >> 8
+    };
+    let (visible, weight) = chunks.iter().take(count).fold((0u64, 0u64), |(v, w), px| {
+        let alpha = u64::from(px[3]);
+        (v + u64::from(luma_of(px)) * alpha, w + alpha)
+    });
+    // Light text on transparency needs a dark background, dark text a light one.
+    let background = if visible < weight * 128 { 255 } else { 0 };
     for px in chunks.iter().take(count) {
-        let luma = ((u32::from(px[0]) * 77 + u32::from(px[1]) * 150 + u32::from(px[2]) * 29) >> 8)
-            .min(255) as u8;
+        let alpha = u32::from(px[3]);
+        let luma = ((luma_of(px) * alpha + background * (255 - alpha)) / 255) as u8;
         sum += u64::from(luma);
         gray.push(luma);
     }
@@ -125,7 +134,8 @@ pub fn recognize_text_with_lang(frame: &RgbaFrame, lang: &str) -> Result<String,
 /// Extract text locally using `libtesseract.so` (via `dlopen` on Linux) with CLI fallback.
 /// `TESSERACT_LANG` overrides the language when it is set.
 pub fn extract_text(frame: &RgbaFrame) -> Result<String, String> {
-    recognize_text_with_lang(frame, "eng")
+    let lang = env_ocr_lang().unwrap_or_else(|| crate::config::DEFAULT_OCR_LANG.to_string());
+    recognize_text_with_lang(frame, &lang)
 }
 
 fn extract_via_cli(gray: &[u8], w: u32, h: u32, lang: &str) -> Result<String, String> {
@@ -179,10 +189,15 @@ fn try_libtesseract(gray: &[u8], w: u32, h: u32, lang: &str) -> Option<Result<St
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
 
+    // Automatic layout keeps columns apart but misses a lone character, which one block finds.
+    const PSM_AUTO: c_int = 3;
+    const PSM_SINGLE_BLOCK: c_int = 6;
+
     struct TessLib {
         create: unsafe extern "C" fn() -> *mut c_void,
         init3: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
         set_image: unsafe extern "C" fn(*mut c_void, *const u8, c_int, c_int, c_int, c_int),
+        set_page_seg_mode: unsafe extern "C" fn(*mut c_void, c_int),
         set_source_resolution: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
         get_utf8_text: unsafe extern "C" fn(*mut c_void) -> *mut c_char,
         delete_text: unsafe extern "C" fn(*mut c_char),
@@ -214,6 +229,7 @@ fn try_libtesseract(gray: &[u8], w: u32, h: u32, lang: &str) -> Option<Result<St
                 let create = load_sym(handle, c"TessBaseAPICreate");
                 let init3 = load_sym(handle, c"TessBaseAPIInit3");
                 let set_image = load_sym(handle, c"TessBaseAPISetImage");
+                let set_psm = load_sym(handle, c"TessBaseAPISetPageSegMode");
                 let set_res = load_sym(handle, c"TessBaseAPISetSourceResolution");
                 let get_text = load_sym(handle, c"TessBaseAPIGetUTF8Text");
                 let del_text = load_sym(handle, c"TessDeleteText");
@@ -223,6 +239,7 @@ fn try_libtesseract(gray: &[u8], w: u32, h: u32, lang: &str) -> Option<Result<St
                 if create.is_null()
                     || init3.is_null()
                     || set_image.is_null()
+                    || set_psm.is_null()
                     || get_text.is_null()
                     || del_text.is_null()
                     || end.is_null()
@@ -243,6 +260,10 @@ fn try_libtesseract(gray: &[u8], w: u32, h: u32, lang: &str) -> Option<Result<St
                         *mut c_void,
                         unsafe extern "C" fn(*mut c_void, *const u8, c_int, c_int, c_int, c_int),
                     >(set_image),
+                    set_page_seg_mode: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void, c_int),
+                    >(set_psm),
                     set_source_resolution: if set_res.is_null() {
                         None
                     } else {
@@ -307,19 +328,23 @@ fn try_libtesseract(gray: &[u8], w: u32, h: u32, lang: &str) -> Option<Result<St
             return None; // Fall back to CLI if tessdata/lang init failed.
         }
 
-        (lib.set_image)(api, gray.as_ptr(), w as c_int, h as c_int, 1, w as c_int);
-        if let Some(set_res) = lib.set_source_resolution {
-            set_res(api, 144);
-        }
+        let mut result = String::new();
+        for mode in [PSM_AUTO, PSM_SINGLE_BLOCK] {
+            (lib.set_page_seg_mode)(api, mode);
+            (lib.set_image)(api, gray.as_ptr(), w as c_int, h as c_int, 1, w as c_int);
+            if let Some(set_res) = lib.set_source_resolution {
+                set_res(api, 144);
+            }
 
-        let text_ptr = (lib.get_utf8_text)(api);
-        let result = if text_ptr.is_null() {
-            String::new()
-        } else {
-            let s = CStr::from_ptr(text_ptr).to_string_lossy().into_owned();
-            (lib.delete_text)(text_ptr);
-            s
-        };
+            let text_ptr = (lib.get_utf8_text)(api);
+            if !text_ptr.is_null() {
+                result = CStr::from_ptr(text_ptr).to_string_lossy().into_owned();
+                (lib.delete_text)(text_ptr);
+            }
+            if !result.trim().is_empty() {
+                break;
+            }
+        }
 
         (lib.end)(api);
         (lib.delete)(api);
@@ -362,6 +387,25 @@ mod tests {
     }
 
     #[test]
+    fn text_on_a_transparent_background_becomes_black_on_white() {
+        for text in [0, 255] {
+            let mut frame = RgbaFrame::new_filled(100, 40, ColorRgba::rgb(0, 0, 0));
+            frame.pixels.fill(0);
+            for y in 10..30 {
+                for x in 20..30 {
+                    let at = (y * 100 + x) * 4;
+                    frame.pixels[at..at + 4].copy_from_slice(&[text, text, text, 255]);
+                }
+            }
+            let (gray, pw, _) = preprocess_for_ocr(&frame);
+            let at = |x: u32, y: u32| {
+                gray[((y * 2 + OCR_BORDER_PX) * pw + x * 2 + OCR_BORDER_PX) as usize]
+            };
+            assert_eq!((at(25, 20), at(70, 20)), (0, 255), "text brightness {text}");
+        }
+    }
+
+    #[test]
     fn tiny_frames_need_no_recognition_and_no_language() {
         let tiny = RgbaFrame::new_filled(1, 1, ColorRgba::rgb(255, 255, 255));
         assert_eq!(recognize_text(&tiny), Ok(String::new()));
@@ -373,11 +417,61 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn libtesseract_installed() -> bool {
+        std::path::Path::new("/usr/lib64/libtesseract.so.5.5").exists()
+            || std::path::Path::new("/usr/lib64/libtesseract.so.5").exists()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn libtesseract_keeps_columns_apart_if_installed() {
+        if !libtesseract_installed() {
+            return;
+        }
+        let left = [
+            "The quick brown fox",
+            "jumped over a lazy",
+            "dog near the river",
+            "while rain was falling",
+            "on the green hills",
+        ];
+        let right = [
+            "Invoices are due on",
+            "the first day of each",
+            "month without delay",
+            "and must be paid by",
+            "bank transfer only",
+        ];
+        let text = |x: f32, line: usize, content: &str| crate::annotations::Annotation {
+            id: 0,
+            color: ColorRgba::BLACK,
+            stroke: 2.0,
+            kind: crate::annotations::AnnotationKind::Text {
+                pos: crate::Point::new(x, 20.0 + line as f32 * 36.0),
+                content: content.to_string(),
+                font_size: 22.0,
+            },
+        };
+        let mut lines = Vec::new();
+        for (x, column) in [(20.0, left), (420.0, right)] {
+            lines.extend(column.iter().enumerate().map(|(i, line)| text(x, i, line)));
+        }
+        let page = RgbaFrame::new_filled(760, 230, ColorRgba::rgb(255, 255, 255));
+        let page = crate::render::render_export(
+            &page,
+            page.full_rect(),
+            &lines,
+            crate::render::ExportStyle::default(),
+        );
+        let out = recognize_text(&page).expect("ocr two columns");
+        let lines: Vec<&str> = out.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines.len(), 10, "columns are mixed: {out:?}");
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn libtesseract_handles_blank_frame_if_installed() {
-        if !std::path::Path::new("/usr/lib64/libtesseract.so.5.5").exists()
-            && !std::path::Path::new("/usr/lib64/libtesseract.so.5").exists()
-        {
+        if !libtesseract_installed() {
             return;
         }
         let blank = RgbaFrame::new_filled(200, 60, ColorRgba::rgb(255, 255, 255));

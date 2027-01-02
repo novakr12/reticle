@@ -721,8 +721,13 @@ impl SnapMap {
         self.grid.is_some() || !self.boxes.is_empty()
     }
 
-    pub fn detect(frame: &RgbaFrame, desktop: Option<Rect>) -> Self {
-        let mut combined = detect_os_windows(desktop, frame.width, frame.height);
+    /// `live` is false for an opened picture, which shows none of the windows open right now.
+    pub fn detect(frame: &RgbaFrame, desktop: Option<Rect>, live: bool) -> Self {
+        let mut combined = if live {
+            detect_os_windows(desktop, frame.width, frame.height)
+        } else {
+            Vec::new()
+        };
         let grid = EdgeGrid::from_frame(frame);
         let (extra_v, extra_h) = if let Some(ref g) = grid {
             let (visual, gv, gh) = g.detect_global_boxes_and_edges(frame);
