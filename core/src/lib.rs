@@ -299,7 +299,33 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Resolve symlinks so atomic rewrites update the target instead of replacing the link,
+/// even when the final target file does not exist yet.
+pub(crate) fn follow_link(path: &Path) -> std::path::PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        match fs::read_link(&current) {
+            Ok(target) => {
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .map(|parent| parent.join(&target))
+                        .unwrap_or(target)
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    current
+}
+
 /// Write `bytes` atomically to `path` via a unique temp file in the same directory.
+/// A symlink at `path` is replaced, never followed: in a shared folder it may be someone else's.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
@@ -410,5 +436,21 @@ mod tests {
             & 0o777;
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(mode, 0o600, "file mode was {mode:#o}, expected 0o600");
+    }
+
+    #[test]
+    fn atomic_writes_replace_a_link_and_spare_its_target() {
+        let dir = std::env::temp_dir().join(format!("reticle-atomic-link-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create folder");
+        let (target, link) = (dir.join("precious"), dir.join("pin.png"));
+        fs::write(&target, "keep").expect("write target");
+        std::os::unix::fs::symlink(&target, &link).expect("create link");
+        write_file_atomic(&link, b"png").expect("atomic write should succeed");
+        let (kept, written) = (fs::read(&target), fs::read(&link));
+        let still_link = link.is_symlink();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(kept.expect("target"), b"keep");
+        assert_eq!(written.expect("written file"), b"png");
+        assert!(!still_link);
     }
 }

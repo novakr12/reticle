@@ -9,7 +9,9 @@ pub use linux::*;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use crate::capture::{logical_desktop_bounds, monitor_pixels};
+    use crate::capture::{
+        OutputGeometry, logical_desktop_bounds, monitor_pixels, output_geometries,
+    };
     use crate::config::Quality;
     use crate::{Rect, portal};
     use futures_core::Stream;
@@ -22,6 +24,7 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
     use zbus::{OwnedObjectPath, OwnedVariant, Variant};
@@ -35,8 +38,61 @@ mod linux {
     const ANY_BUFFERS: u32 = 1;
     const FRAME_QUEUE: &str = "queue max-size-buffers=4 max-size-bytes=0";
 
+    static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_stop_signal(_sig: libc::c_int) {
+        STOP_REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stop_requested() -> bool {
+        STOP_REQUESTED.load(Ordering::Relaxed)
+    }
+
+    /// Catches SIGINT, SIGTERM and SIGHUP so a terminal recording finishes and remuxes cleanly.
+    /// Restores the previous signal dispositions when dropped.
+    pub struct StopSignalGuard {
+        previous: Vec<(libc::c_int, libc::sigaction)>,
+    }
+
+    impl Drop for StopSignalGuard {
+        fn drop(&mut self) {
+            for (sig, prev) in &self.previous {
+                unsafe { libc::sigaction(*sig, prev, std::ptr::null_mut()) };
+            }
+            STOP_REQUESTED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn install_stop_signals() -> StopSignalGuard {
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        let install = |sig: libc::c_int| unsafe {
+            let mut prev: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut prev) != 0 {
+                return None;
+            }
+            let hangup = sig == libc::SIGHUP;
+            // `nohup` asks to keep recording after the terminal closes.
+            if hangup && prev.sa_sigaction == libc::SIG_IGN {
+                return None;
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_stop_signal as *const () as usize;
+            // A second signal falls back to the default action if shutdown stalls, except for
+            // SIGHUP, which a closing terminal can send twice (from the kernel and the shell).
+            action.sa_flags = if hangup { 0 } else { libc::SA_RESETHAND };
+            libc::sigemptyset(&mut action.sa_mask);
+            (libc::sigaction(sig, &action, std::ptr::null_mut()) == 0).then_some((sig, prev))
+        };
+        StopSignalGuard {
+            previous: [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
+                .into_iter()
+                .filter_map(install)
+                .collect(),
+        }
+    }
+
     pub struct Recording {
-        worker: JoinHandle<io::Result<()>>,
+        worker: JoinHandle<io::Result<Option<String>>>,
     }
 
     impl Recording {
@@ -44,7 +100,9 @@ mod linux {
             self.worker.is_finished()
         }
 
-        pub fn wait(self) -> io::Result<()> {
+        /// Wait for the recording to finish. Returns `Ok(Some(warning))` when the encoder
+        /// stopped early but a playable video was still saved.
+        pub fn wait(self) -> io::Result<Option<String>> {
             self.worker
                 .join()
                 .unwrap_or_else(|_| Err(io::Error::other("the recorder crashed")))
@@ -56,6 +114,7 @@ mod linux {
         session: OwnedObjectPath,
         node: u32,
         monitor: Option<Rect>,
+        mapping_id: Option<String>,
         restore_token: Option<String>,
     }
 
@@ -90,12 +149,17 @@ mod linux {
         let (cast, child) = runtime
             .block_on(async {
                 let mut saved_token = fs::read_to_string(token_path()).ok();
+                let outputs = output_geometries();
                 loop {
                     let cast = open_screencast(saved_token.as_deref()).await?;
-                    let monitor = cast
-                        .monitor
-                        .or_else(logical_desktop_bounds)
-                        .unwrap_or(region);
+                    let monitor = resolve_monitor_rect(
+                        cast.monitor,
+                        cast.mapping_id.as_deref(),
+                        region,
+                        &outputs,
+                    )
+                    .or_else(logical_desktop_bounds)
+                    .unwrap_or(region);
                     if crop_margins(region, monitor, monitor.w as u32, monitor.h as u32).is_none() {
                         cast.close().await;
                         // Saved restore token pointed to a different monitor, so clear it and re-prompt.
@@ -109,7 +173,7 @@ mod linux {
                     if let Some(token) = &cast.restore_token {
                         let _ = crate::write_file_atomic(&token_path(), token.as_bytes());
                     }
-                    if listener.accept().is_ok() {
+                    if stop_requested() || listener.accept().is_ok() {
                         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
                     }
                     let mut size = monitor_pixels(monitor);
@@ -149,9 +213,21 @@ mod linux {
             let result = supervise(child, &listener);
             release_socket();
             runtime.block_on(cast.close());
-            finish_video(&raw, &path).map_err(|err| result.err().unwrap_or(err))
+            combine_recording_results(result, finish_video(&raw, &path))
         });
         Ok(Recording { worker })
+    }
+
+    fn combine_recording_results(
+        supervise: io::Result<()>,
+        finish: io::Result<()>,
+    ) -> io::Result<Option<String>> {
+        match (supervise, finish) {
+            (Ok(()), Ok(())) => Ok(None),
+            (Err(sup), Ok(())) => Ok(Some(format!("Recording stopped early ({sup})"))),
+            (Ok(()), Err(fin)) => Err(fin),
+            (Err(sup), Err(fin)) => Err(io::Error::new(fin.kind(), format!("{fin} ({sup})"))),
+        }
     }
 
     fn finish_video(raw: &Path, path: &Path) -> io::Result<()> {
@@ -205,7 +281,7 @@ mod linux {
                 };
             }
             match stopping {
-                None if listener.accept().is_ok() => {
+                None if stop_requested() || listener.accept().is_ok() => {
                     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
                     stopping = Some(Instant::now());
                 }
@@ -300,29 +376,44 @@ mod linux {
         let monitor = pair("position")
             .zip(pair("size"))
             .map(|((x, y), (w, h))| Rect::new(x as f32, y as f32, w as f32, h as f32));
+        let mapping_id = properties
+            .get("mapping_id")
+            .and_then(|v| v.try_clone().ok())
+            .and_then(|v| String::try_from(v).ok())
+            .filter(|s| !s.is_empty());
         Ok(Screencast {
             conn,
             session,
             node,
             monitor,
+            mapping_id,
             restore_token: started
                 .remove("restore_token")
                 .and_then(|v| v.try_into().ok()),
         })
     }
 
+    /// Runs in the forked child, so only async-signal-safe calls are allowed.
+    fn prepare_encoder(remote: libc::c_int) -> io::Result<()> {
+        unsafe {
+            // Keep gst-launch out of the terminal's foreground group so Ctrl+C goes
+            // through supervise(), which stops the pipeline and remuxes the MP4 cleanly.
+            let _ = libc::setpgid(0, 0);
+            // If reticle dies first, stop recording too. This follows the thread that spawned
+            // the encoder, so start() must be called from one that outlives the recording.
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGINT as libc::c_ulong);
+            if libc::fcntl(remote, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     fn gst_launch(remote: &OwnedFd) -> Command {
         let fd = remote.as_raw_fd();
         let mut command = Command::new("gst-launch-1.0");
         command.stdin(Stdio::null());
-        unsafe {
-            command.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        unsafe { command.pre_exec(move || prepare_encoder(fd)) };
         command
     }
 
@@ -479,6 +570,52 @@ mod linux {
             .spawn()
     }
 
+    /// Reconcile the portal's reported stream rectangle with the Wayland compositor's
+    /// logical output layout. Portals like xdg-desktop-portal-hyprland and
+    /// xdg-desktop-portal-wlr can report `(0, 0)` and physical pixel dimensions instead
+    /// of logical coordinates; matching against `output_geometries` recovers the true
+    /// logical origin and extent for scaled and secondary monitors.
+    fn resolve_monitor_rect(
+        portal_rect: Option<Rect>,
+        mapping_id: Option<&str>,
+        region: Rect,
+        outputs: &[OutputGeometry],
+    ) -> Option<Rect> {
+        if outputs.is_empty() {
+            return portal_rect;
+        }
+        if let Some(id) = mapping_id
+            && let Some(out) = outputs.iter().find(|o| o.name == id)
+        {
+            return Some(out.logical);
+        }
+        let pr = portal_rect?;
+        let approx = |a: f32, b: f32| (a - b).abs() <= 2.0;
+        if outputs.iter().any(|o| {
+            approx(o.logical.x, pr.x)
+                && approx(o.logical.y, pr.y)
+                && approx(o.logical.w, pr.w)
+                && approx(o.logical.h, pr.h)
+        }) {
+            return Some(pr);
+        }
+        let stream_size = (pr.w.round().max(0.0) as u32, pr.h.round().max(0.0) as u32);
+        let matching: Vec<&OutputGeometry> = outputs
+            .iter()
+            .filter(|o| o.pixels == stream_size || (o.pixels.1, o.pixels.0) == stream_size)
+            .collect();
+        if let Some(out) = matching
+            .iter()
+            .find(|o| crop_margins(region, o.logical, o.pixels.0, o.pixels.1).is_some())
+        {
+            return Some(out.logical);
+        }
+        if matching.len() == 1 {
+            return Some(matching[0].logical);
+        }
+        Some(pr)
+    }
+
     fn crop_margins(region: Rect, monitor: Rect, width: u32, height: u32) -> Option<[u32; 4]> {
         let span = |start: f32, length: f32, origin: f32, extent: f32, pixels: u32| {
             let scale = pixels as f32 / extent;
@@ -577,18 +714,17 @@ mod linux {
     }
 
     pub fn notify_saved(file: &Path) {
+        notify_saved_with("Recording saved", &file.display().to_string(), file);
+    }
+
+    pub fn notify_saved_with(title: &str, body: &str, file: &Path) {
         let _ = session_runtime().map(|runtime| {
             let clicked = async {
                 let conn = zbus::Connection::session().await?;
                 let proxy = notifications(&conn).await?;
                 let mut signals = proxy.receive_all_signals().await?;
-                let id = send_notification(
-                    &proxy,
-                    "Recording saved",
-                    &file.display().to_string(),
-                    &["default", "Open folder"],
-                )
-                .await?;
+                let id =
+                    send_notification(&proxy, title, body, &["default", "Open folder"]).await?;
                 let mut activation_token = None;
                 while let Some(signal) =
                     std::future::poll_fn(|cx| Pin::new(&mut signals).poll_next(cx)).await
@@ -686,6 +822,54 @@ mod linux {
         }
 
         #[test]
+        fn portal_physical_size_and_origin_reconcile_with_wayland_outputs() {
+            let scaled = OutputGeometry {
+                name: "DP-1".into(),
+                logical: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                pixels: (3840, 2160),
+            };
+            let secondary = OutputGeometry {
+                name: "HDMI-A-1".into(),
+                logical: Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+                pixels: (1920, 1080),
+            };
+            let outputs = [scaled.clone(), secondary.clone()];
+
+            // Scaled 4K monitor where portal reports (0, 0) + physical 3840x2160.
+            let region = Rect::new(480.0, 270.0, 960.0, 540.0);
+            let resolved = resolve_monitor_rect(
+                Some(Rect::new(0.0, 0.0, 3840.0, 2160.0)),
+                None,
+                region,
+                &outputs,
+            )
+            .expect("resolved scaled output");
+            assert_eq!(resolved, scaled.logical);
+            assert_eq!(
+                crop_margins(region, resolved, 3840, 2160),
+                Some([960, 540, 960, 540])
+            );
+
+            // Secondary monitor where portal reports (0, 0) + 1920x1080 instead of x=1920.
+            let right_region = Rect::new(2020.0, 100.0, 400.0, 300.0);
+            let resolved_right = resolve_monitor_rect(
+                Some(Rect::new(0.0, 0.0, 1920.0, 1080.0)),
+                Some("HDMI-A-1"),
+                right_region,
+                &outputs,
+            )
+            .expect("resolved by mapping_id");
+            assert_eq!(resolved_right, secondary.logical);
+
+            // Portal already reporting true logical coords keeps them directly.
+            let logical_portal = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
+            assert_eq!(
+                resolve_monitor_rect(Some(logical_portal), None, right_region, &outputs),
+                Some(logical_portal)
+            );
+        }
+
+        #[test]
         fn selections_on_one_monitor_keep_their_desktop_position() {
             let right_monitor = Rect::new(1920.0, 100.0, 1280.0, 720.0);
             assert_eq!(
@@ -720,6 +904,68 @@ mod linux {
             let caps = "caps = video/x-raw, format=(string)BGRx, width=(int)2560, height=(int)1440, max-framerate=(fraction)60/1";
             assert_eq!(parse_size(caps), Some((2560, 1440)));
             assert_eq!(parse_size("no caps here"), None);
+        }
+
+        #[test]
+        fn the_encoder_stops_when_its_parent_dies() {
+            use std::os::unix::process::ExitStatusExt;
+            let mut child = std::thread::spawn(|| {
+                let mut command = Command::new("sleep");
+                command.arg("20");
+                unsafe { command.pre_exec(|| prepare_encoder(0)) };
+                command.spawn().expect("run sleep")
+            })
+            .join()
+            .expect("spawning thread");
+            let status = child.wait().expect("wait for sleep");
+            assert_eq!(status.signal(), Some(libc::SIGINT));
+        }
+
+        #[test]
+        fn closing_the_terminal_finishes_the_recording_unless_it_runs_under_nohup() {
+            unsafe {
+                let before = libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                let signals = install_stop_signals();
+                libc::raise(libc::SIGHUP);
+                libc::raise(libc::SIGHUP);
+                assert!(stop_requested());
+                drop(signals);
+
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                let signals = install_stop_signals();
+                libc::raise(libc::SIGHUP);
+                assert!(!stop_requested());
+                drop(signals);
+                libc::signal(libc::SIGHUP, before);
+            }
+        }
+
+        #[test]
+        fn combine_recording_results_keeps_early_stop_and_mkv_path() {
+            assert_eq!(
+                combine_recording_results(Ok(()), Ok(())).expect("clean stop"),
+                None
+            );
+
+            let warning = combine_recording_results(
+                Err(io::Error::other("gst-launch-1.0: exit status: 1")),
+                Ok(()),
+            )
+            .expect("partial video saved")
+            .expect("early stop warning");
+            assert!(warning.contains("stopped early"));
+            assert!(warning.contains("gst-launch-1.0"));
+
+            let both_err = combine_recording_results(
+                Err(io::Error::other("gst-launch-1.0: exit status: 1")),
+                Err(io::Error::other(
+                    "could not make the MP4; the recording is in /tmp/shot.mkv",
+                )),
+            )
+            .expect_err("finish failed");
+            let msg = both_err.to_string();
+            assert!(msg.contains("/tmp/shot.mkv"), "lost raw path: {msg}");
+            assert!(msg.contains("gst-launch-1.0"), "lost cause: {msg}");
         }
     }
 }

@@ -1,4 +1,6 @@
-use crate::{RgbaFrame, now_unix_secs, write_file_atomic};
+#[cfg(not(target_os = "windows"))]
+use crate::now_unix_secs;
+use crate::{RgbaFrame, write_file_atomic};
 use image::ImageEncoder;
 use std::ffi::OsString;
 use std::fs;
@@ -20,27 +22,40 @@ pub fn encode_png(frame: &RgbaFrame) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(target_os = "linux")]
+fn run_wl_copy(args: &[&str], bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("wl-copy")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                io::Error::new(io::ErrorKind::NotFound, "Install wl-clipboard to copy")
+            } else {
+                err
+            }
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(bytes)?;
+    }
+    let status = child.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("wl-copy exited with {status}")))
+    }
+}
+
 /// Copy a PNG image to the OS clipboard (`wl-copy` on Wayland, `arboard` otherwise).
 pub fn copy_png_to_clipboard(png_bytes: &[u8], frame: &RgbaFrame) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if is_wayland() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let mut child = Command::new("wl-copy")
-            .args(["--type", "image/png"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(png_bytes)?;
-        }
-        let status = child.wait()?;
-        if status.success() {
-            return Ok(());
-        }
-        return Err(io::Error::other(format!("wl-copy exited with {status}")));
+        return run_wl_copy(&["--type", "image/png"], png_bytes);
     }
 
     let _ = png_bytes;
@@ -57,22 +72,8 @@ pub fn copy_png_to_clipboard(png_bytes: &[u8], frame: &RgbaFrame) -> io::Result<
 pub fn copy_text_to_clipboard(text: &str) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if is_wayland() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let mut child = Command::new("wl-copy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes())?;
-        }
-        let status = child.wait()?;
-        if status.success() {
-            return Ok(());
-        }
-        return Err(io::Error::other(format!("wl-copy exited with {status}")));
+        // Explicit MIME type stops wl-copy from invoking xdg-mime guessing on short or magic-header text.
+        return run_wl_copy(&["--type", "text/plain;charset=utf-8"], text.as_bytes());
     }
 
     let mut cb = arboard::Clipboard::new().map_err(io::Error::other)?;
@@ -98,7 +99,7 @@ pub fn save_png(png_bytes: &[u8], dir: &Path, explicit_path: Option<&Path>) -> i
 
 pub fn timestamped_path(dir: &Path, extension: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
-    let stamp = format_timestamp(now_unix_secs());
+    let stamp = current_timestamp();
     let mut candidate = dir.join(format!("reticle-{stamp}.{extension}"));
     let mut suffix = 1usize;
     while candidate.exists() && suffix < 1_000 {
@@ -164,6 +165,21 @@ fn is_wayland() -> bool {
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
 }
 
+fn current_timestamp() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let st = unsafe { ::windows::Win32::System::SystemInformation::GetLocalTime() };
+        format!(
+            "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    format_timestamp(now_unix_secs())
+}
+
+#[cfg(not(target_os = "windows"))]
 fn format_timestamp(unix_secs: u64) -> String {
     #[cfg(target_os = "linux")]
     {

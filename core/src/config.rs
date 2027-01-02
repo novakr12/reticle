@@ -125,6 +125,69 @@ fn unused_backup_path(path: &Path) -> PathBuf {
         .expect("a free backup name")
 }
 
+/// Partial preference update applied onto the latest `config.json` on disk so
+/// unrelated settings edited elsewhere are never overwritten by a stale copy.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ConfigPatch {
+    pub default_color_hex: Option<String>,
+    pub default_stroke: Option<f32>,
+    pub beautify_frame: Option<bool>,
+    pub record_quality: Option<Quality>,
+    pub record_fps: Option<u32>,
+    pub last_tool: Option<String>,
+    pub last_region: Option<Region>,
+}
+
+impl ConfigPatch {
+    pub fn merge(&mut self, newer: Self) {
+        if newer.default_color_hex.is_some() {
+            self.default_color_hex = newer.default_color_hex;
+        }
+        if newer.default_stroke.is_some() {
+            self.default_stroke = newer.default_stroke;
+        }
+        if newer.beautify_frame.is_some() {
+            self.beautify_frame = newer.beautify_frame;
+        }
+        if newer.record_quality.is_some() {
+            self.record_quality = newer.record_quality;
+        }
+        if newer.record_fps.is_some() {
+            self.record_fps = newer.record_fps;
+        }
+        if newer.last_tool.is_some() {
+            self.last_tool = newer.last_tool;
+        }
+        if newer.last_region.is_some() {
+            self.last_region = newer.last_region;
+        }
+    }
+
+    pub fn apply(&self, cfg: &mut Config) {
+        if let Some(ref hex) = self.default_color_hex {
+            cfg.default_color_hex.clone_from(hex);
+        }
+        if let Some(stroke) = self.default_stroke {
+            cfg.default_stroke = stroke;
+        }
+        if let Some(beautify) = self.beautify_frame {
+            cfg.beautify_frame = beautify;
+        }
+        if let Some(quality) = self.record_quality {
+            cfg.record_quality = quality;
+        }
+        if let Some(fps) = self.record_fps {
+            cfg.record_fps = fps;
+        }
+        if let Some(ref tool) = self.last_tool {
+            cfg.last_tool = Some(tool.clone());
+        }
+        if let Some(region) = self.last_region {
+            cfg.last_region = Some(region);
+        }
+    }
+}
+
 impl Config {
     pub fn load() -> Self {
         Self::load_from(&config_path())
@@ -135,6 +198,7 @@ impl Config {
             return Self::default();
         };
         serde_json::from_slice(&raw).unwrap_or_else(|_| {
+            let path = &crate::follow_link(path);
             let backup = unused_backup_path(path);
             let moved = fs::rename(path, &backup).is_ok();
             Self {
@@ -157,7 +221,18 @@ impl Config {
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        write_file_atomic(path, &json)
+        write_file_atomic(&crate::follow_link(path), &json)
+    }
+
+    /// Re-read `path`, apply only the fields present in `patch`, and write it back atomically.
+    pub fn apply_patch_to(path: &Path, patch: &ConfigPatch) -> io::Result<()> {
+        let mut current = match fs::read(path) {
+            Ok(raw) => serde_json::from_slice(&raw).map_err(io::Error::other)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(err) => return Err(err),
+        };
+        patch.apply(&mut current);
+        current.save_to(path)
     }
 
     pub fn effective_save_dir(&self) -> PathBuf {
@@ -166,9 +241,13 @@ impl Config {
             .unwrap_or_else(default_screenshots_dir)
     }
 
-    /// The configured OCR language, safe to hand to `tesseract -l`.
+    /// `TESSERACT_LANG` or else the configured OCR language, safe to hand to `tesseract -l`.
     pub fn sanitized_ocr_lang(&self) -> String {
-        sanitize_ocr_lang(&self.ocr_lang)
+        sanitize_ocr_lang(
+            crate::ocr::env_ocr_lang()
+                .as_ref()
+                .unwrap_or(&self.ocr_lang),
+        )
     }
 }
 
@@ -245,6 +324,70 @@ mod tests {
         let quality: Config =
             serde_json::from_str(r#"{"record_quality":"low"}"#).expect("parse quality");
         assert_eq!(quality.record_quality, Quality::Low);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_file_stays_a_link() {
+        let dir = std::env::temp_dir().join(format!("reticle-config-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dotfiles")).expect("create dotfiles");
+        let (link, real) = (dir.join("config.json"), dir.join("dotfiles/reticle.json"));
+        std::os::unix::fs::symlink("dotfiles/reticle.json", &link).expect("create link");
+
+        // The first round creates the missing target, the second one replaces it.
+        for stroke in [6.0, 8.0] {
+            let cfg = Config {
+                default_stroke: stroke,
+                ..Config::default()
+            };
+            cfg.save_to(&link).expect("save through the link");
+            assert!(link.is_symlink());
+            assert_eq!(Config::load_from(&real), cfg);
+        }
+
+        fs::write(&real, "{ damaged").expect("write damaged config");
+        let damaged = Config::load_from(&link);
+        let backup = damaged.damaged_file.expect("a backup of the damaged file");
+        assert_eq!(
+            fs::read_to_string(backup).expect("read backup"),
+            "{ damaged"
+        );
+        assert!(link.is_symlink());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patching_settings_preserves_changes_made_elsewhere() {
+        let dir = std::env::temp_dir().join(format!("reticle-config-patch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+
+        let external = Config {
+            after_save: vec!["dropline".to_string(), "{file}".to_string()],
+            record_quality: Quality::High,
+            save_dir: Some(PathBuf::from("/tmp/custom")),
+            ..Config::default()
+        };
+        external.save_to(&path).expect("write external config");
+
+        let mut patch = ConfigPatch {
+            default_color_hex: Some("#22C55E".to_string()),
+            ..ConfigPatch::default()
+        };
+        patch.merge(ConfigPatch {
+            last_tool: Some("censor".to_string()),
+            ..ConfigPatch::default()
+        });
+        Config::apply_patch_to(&path, &patch).expect("apply patch");
+
+        let reloaded = Config::load_from(&path);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(reloaded.default_color_hex, "#22C55E");
+        assert_eq!(reloaded.last_tool.as_deref(), Some("censor"));
+        assert_eq!(reloaded.after_save, external.after_save);
+        assert_eq!(reloaded.record_quality, Quality::High);
+        assert_eq!(reloaded.save_dir, external.save_dir);
     }
 
     #[test]
